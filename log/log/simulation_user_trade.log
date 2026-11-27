@@ -51327,3 +51327,6 @@ KeyError: '期货合约'
 2026-11-27 17:47:49 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
 2026-11-27 17:55:57 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
 2026-11-27 18:00:43 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 20:37:50 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 20:40:38 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 20:52:09 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序

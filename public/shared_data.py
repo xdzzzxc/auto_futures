@@ -186,8 +186,8 @@ def is_trade_status() -> bool:
     has_pos = False
     try:
         with ctrl_rlock:
-            equity_ctrl = ths_common_control["权益"][0]
-            available_ctrl = ths_common_control["可用资金"][0]
+            equity_ctrl = ths_common_control["权益"]
+            available_ctrl = ths_common_control["可用资金"]
             equity_text = equity_ctrl.window_text().strip()
             available_text = available_ctrl.window_text().strip()
 
@@ -209,8 +209,8 @@ def is_trade_status() -> bool:
             try:
                 # 读取UI控件，ths_lock保护
                 with ctrl_rlock:
-                    profit_loss_ctrl = ths_common_control["盈亏"][0]
-                    ts_code_text = ths_common_control["期货代码"][0].window_text().strip()
+                    profit_loss_ctrl = ths_common_control["盈亏"]
+                    ts_code_text = ths_common_control["期货代码"].window_text().strip()
                     profit_text = profit_loss_ctrl.window_text().strip()
 
                 # 判断多空，赋值给全局direction
@@ -485,14 +485,14 @@ def set_lots():
     if not lot_ctrl_list:
         print_context(f"⚠️[set_lots] ths_common_control 找不到【手数】控件，跳过UI填充，仅内存生效")
         return
-    fut_ctrl = lot_ctrl_list[0]
+    fut_ctrl = lot_ctrl_list
 
     # 读取界面当前合约（控件缺失/读取异常时回退到全局 ts_code，避免 KeyError 中断）
-    code_ctrl_list = ths_common_control.get("期货代码")
+    code_ctrl = ths_common_control.get("期货代码")
     ui_code = ""
-    if code_ctrl_list and len(code_ctrl_list) > 0:
+    if code_ctrl:
         try:
-            ui_code = code_ctrl_list[0].window_text().strip()
+            ui_code = code_ctrl.window_text().strip()
         except Exception:
             ui_code = ""
     with variables_rlock:
