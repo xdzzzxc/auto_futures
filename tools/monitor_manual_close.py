@@ -13,8 +13,8 @@ def monitor_manual_close():
     print("【老仓监控】线程已进入，开始盯盈亏！")
     ths_window = shared_data.trade_window
     interval = shared_data.valid_trade_interval or 5
-    profit_loss_ctrl = shared_data.ths_common_control["盈亏"][0]
-    close_ctrl = shared_data.ths_common_control["平仓"][0]
+    profit_loss_ctrl = shared_data.ths_common_control["盈亏"]
+    close_ctrl = shared_data.ths_common_control["平仓"]
 
     while True:
         try:

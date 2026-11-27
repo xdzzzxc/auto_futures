@@ -102,7 +102,7 @@ def save_trade_data(data_list):  # 追加交易数据到excel工作薄工作表[
 def monitor_trade():  # 设置成线程监控是否完成交易（平仓）
     try:
         future_code = shared_data.ts_code
-        margin_ctrl = shared_data.ths_common_control['盈亏'][0]
+        margin_ctrl = shared_data.ths_common_control['盈亏']
         char = re.findall(r'[A-Za-z]+', future_code)[0]
         suffix = re.findall(r'\d+', future_code)[0]
         future_name = select_future_dict[char][0] + suffix

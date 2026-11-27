@@ -18,9 +18,9 @@ def get_current_price(ts_code="m2701"):
 
     # 锁定读取控件句柄
     with ctrl_rlock:
-        code_ctrl = shared_data.ths_common_control['期货代码'][0]
-        lock_ctrl = shared_data.ths_common_control["商品锁"][0]
-        yk_ctrl = shared_data.ths_common_control["盈亏"][0]
+        code_ctrl = shared_data.ths_common_control['期货代码']
+        lock_ctrl = shared_data.ths_common_control["商品锁"]
+        yk_ctrl = shared_data.ths_common_control["盈亏"]
     window = shared_data.trade_window
 
     # 内部工具函数：实时获取界面当前合约
@@ -67,7 +67,7 @@ def get_current_price(ts_code="m2701"):
 
 
         # 非交易时间仅打印日志
-        if not shared_data.trade_flag():
+        if not shared_data.is_trade_period():
             if shared_data.set_lots_flag:
                 set_lots()  # 合约切换后更新对应合约的手数
                 shared_data.set_lots_flag = False
@@ -86,7 +86,7 @@ def get_current_price(ts_code="m2701"):
         try:
             # 读取价格控件
             with shared_data.ctrl_rlock:
-                price_ctrl = shared_data.ths_common_control['即时价格'][0]
+                price_ctrl = shared_data.ths_common_control['即时价格']
                 price_text = price_ctrl.window_text().strip()
             # 价格格式校验
             if not price_text or not price_patten.match(price_text):
@@ -113,5 +113,5 @@ def get_current_price(ts_code="m2701"):
         sleep(shared_data.get_price_interval)
 
 if __name__ == "__main__":
-    print("交易状态：", shared_data.trade_flag())
+    print("交易状态：", shared_data.is_trade_period())
     get_current_price("m2701")

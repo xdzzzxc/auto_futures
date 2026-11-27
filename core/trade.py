@@ -8,8 +8,17 @@ from data.db_price import read_db, batch_write_price
 from public.jiaoyisuo import get_future_info
 from public import shared_data
 from public.print_context import print_context
-from public.shared_data import click_position, is_trade_status, trade_flag, is_cooling, variables_rlock
-from core.connect_ths import set_loss_profit
+from public.shared_data import (click_position_ctrl,
+                                is_trade_status,
+                                is_trade_period,
+                                is_cooling,
+                                variables_rlock,
+                                dict_rlock,
+                                set_lots,
+                                trade_window,
+                                ths_common_control,
+                                simulate_input)
+from tools.connect_ths import set_loss_profit
 import ast
 from core.monitor import auto_trade
 import signal
@@ -33,6 +42,7 @@ GLOBAL_NO_EVAL_KEYS = {
     "pre_profit",
     "pre_loss",
 }
+
 _NO_EVAL = {}
 
 trans_map = {
@@ -116,7 +126,6 @@ def is_user_reach_max_limit(user_type: int) -> tuple[bool, int, int]:
     today_cnt, max_cnt = get_user_today_trade_stat(user_type)
     return today_cnt >= max_cnt, today_cnt, max_cnt
 
-
 # =========================================================================================
 stop_flag = False
 
@@ -129,16 +138,62 @@ def sig_handler(signum, frame):
 signal.signal(signal.SIGINT, sig_handler)
 signal.signal(signal.SIGTERM, sig_handler)
 
-# 配置文件路径 & 文件修改时间记录
+# ===================== 策略文件路径：按品种前缀隔离，兜底全局 cfg_pool.yaml =====================
 # 获取trade.py脚本所在目录
 _BASE_DIR = get_data_cache_dir(folder=1)
-CFG_POOL_PATH = os.path.join(_BASE_DIR, "yaml", "cfg_pool.yaml")
-print_context(f"本项目策略文件路径：{CFG_POOL_PATH}")
-_last_cfg_mtime = 0.0
-config_pool = None  # 惰性初始化，不在import阶段加载
+YAML_DIR = os.path.join(_BASE_DIR, "yaml")
+# 兜底全局策略文件：品种独立策略文件不存在时回退使用
+FALLBACK_CFG_PATH = os.path.join(YAML_DIR, "cfg_pool.yaml")
 
 
-def reset_temp_params_in_yaml(yaml_path: str = CFG_POOL_PATH):
+def get_variety_prefix(ts_code: str) -> str:
+    """
+    从期货合约代码提取品种前缀（小写），用于匹配策略文件
+    c2701 -> c ; m2701 -> m ; ma2701 -> ma ; fg2701 -> fg ; jd2701 -> jd
+    """
+    if not ts_code:
+        return ""
+    ts = str(ts_code).strip().lower()
+    for idx, char in enumerate(ts):
+        if char.isdigit():
+            return ts[:idx]
+    return ts
+
+
+def get_variety_cfg_path(ts_code: str) -> str:
+    """按品种前缀生成独立策略文件路径：c2701 -> yaml/c_cfg_pool.yaml"""
+    prefix = get_variety_prefix(ts_code)
+    return os.path.join(YAML_DIR, f"{prefix}_cfg_pool.yaml")
+
+
+def get_effective_cfg_path(ts_code: str) -> str:
+    """
+    优先品种独立策略文件；不存在则回退兜底全局 cfg_pool.yaml
+    """
+    var_path = get_variety_cfg_path(ts_code)
+    if os.path.exists(var_path):
+        return var_path
+    return FALLBACK_CFG_PATH
+
+
+# 惰性初始化，不在import阶段加载
+# 缓存按【文件路径】隔离：config_pool[path] = 策略dict；_last_cfg_mtime[path] = 文件修改时间
+config_pool: dict[str, dict | None] = {}
+_last_cfg_mtime: dict[str, float] = {}
+
+print_context(f"本项目策略文件目录：{YAML_DIR}")
+
+
+def reset_temp_params_in_yaml(ts_code: str):
+    """
+    重置当前品种对应yaml中的临时止盈止损与切换合约参数。
+    入参为合约代码，自动定位该品种独立策略文件（不存在则回退全局 cfg_pool.yaml）。
+    """
+    if not ts_code:
+        print_context("[reset_temp_params_in_yaml] ❌ ts_code为空，跳过重置yaml临时参数！")
+        return
+
+    yaml_path = get_effective_cfg_path(ts_code)
     try:
         p = Path(yaml_path).resolve()
         print_context(f"📂 当前操作的yaml绝对路径：{p}")
@@ -157,7 +212,8 @@ def reset_temp_params_in_yaml(yaml_path: str = CFG_POOL_PATH):
             # 重置：临时止盈止损置空；冷却时间恢复默认5
             cfg["temp_params"]["temp_profit"] = None
             cfg["temp_params"]["temp_loss"] = None
-            cfg["change_future_code"] = shared_data.ts_code
+            # 注意：trade_future_code 必须写在 temp_params 块内，与 sync_temp_params 的读取路径保持一致
+            cfg["temp_params"]["trade_future_code"] = ts_code or shared_data.ts_code
             # cfg["temp_params"]["valid_trade_interval"] = 5  # 这里不能写回，因为我临时设置的目的就是在后阶段改变冷却时间间隔的
 
             with open(yaml_path, "w", encoding="utf-8") as f:
@@ -168,94 +224,127 @@ def reset_temp_params_in_yaml(yaml_path: str = CFG_POOL_PATH):
                 check_cfg = yaml.load(f) or {}
 
         print_context(f"✅写入后校验 temp_params：{check_cfg.get('temp_params')}")
-        # print_context("✅开仓完成，已重置yaml中temp_params，恢复默认冷却时间")
-
     except Exception as e:
         print_context(f"❌重置yaml temp_params失败: {str(e)}")
+
+
 
 def sync_temp_params(new_pool: dict):
     """
     热加载完成后同步临时止盈止损等参数
     temp_profit / temp_loss：仅【有持仓】并且参数不为null时，更新shared_data.pre_profit/pre_loss
     valid_trade_interval：无论有无持仓，参数不为null就更新shared_data.valid_trade_interval
+    temp_lots：当日合约临时手数，写入tscode_lots_dict，不改动default_lots_dict基准模板
     """
     temp_params = new_pool.get("temp_params", {})
     temp_profit = temp_params.get("temp_profit")
     temp_loss = temp_params.get("temp_loss")
     temp_valid_trade_interval = temp_params.get("valid_trade_interval")
-    lots = temp_params.get("temp_lots", 1)
+    temp_lots_raw = temp_params.get("temp_lots")
     temp_hold_value = temp_params.get("temp_hold_value", 0)
-    temp_get_price_interval = temp_params.get("temp_get_price_interval", 1)
-    change_future_code = temp_params.get("change_future_code", None)
-    if change_future_code:
-        with variables_rlock:
-            shared_data.ts_code = change_future_code
-            print_context(f"✅量化拟交易期货品种 >>> {shared_data.ts_code}")
-    if temp_hold_value is None:
-        temp_hold_value = 0
     temp_direction = temp_params.get("temp_direction", "")
+    temp_get_price_interval = temp_params.get("temp_get_price_interval")
+    trade_future_code = temp_params.get("trade_future_code", None)
 
-    if temp_get_price_interval is not None or temp_valid_trade_interval != 0:
-        with shared_data.variables_rlock:
-            shared_data.get_price_interval = temp_get_price_interval
-            print_context(f"✅[临时参数热更新] 获取交易品种实时价格频率已变更为：{temp_get_price_interval}")
-    with shared_data.variables_rlock:
-        if temp_direction:
-            with variables_rlock:
-                shared_data.direction = temp_params.get("temp_direction")
-                print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]大盘走势已变更为：{temp_direction}")
-        else:
-            with variables_rlock:
-                print_context(f"[{shared_data.ts_code}]今日交易大盘方向（已选，未变更）：{shared_data.direction}")
-        if temp_hold_value > 1:
-            with variables_rlock:
-                shared_data.hold_value = int(temp_hold_value)
-                print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易保本差值临时修改为：{int(temp_hold_value)},只能在下次交易时生效！")
+    # 1. 切换合约
+    if trade_future_code:
+        with variables_rlock:
+            shared_data.ts_code = trade_future_code
+        print_context(f"✅量化拟交易期货品种 >>> {shared_data.ts_code}")
 
-    with shared_data.variables_rlock:
-        # valid_trade_interval：不管有没有持仓，只要不为null就更新
-        if temp_valid_trade_interval is not None:
-            try:
-                shared_data.valid_trade_interval = float(temp_valid_trade_interval)
-                print_context(
-                    f"✅[临时参数热更新] valid_trade_interval 更新为 {shared_data.valid_trade_interval}分钟 - (交易冷却期)")
-            except (ValueError, TypeError):
-                print_context(f"❌[临时参数] temp_valid_trade_interval 数值解析失败: {temp_valid_trade_interval}")
-
-
-        # 无持仓，临时止盈止损直接跳过
-        if not is_trade_status():
-            print_context("[temp_params] 当前无持仓，忽略临时止盈止损参数")
-            return
-
-        # 持仓状态：temp_profit不为null，直接赋值，不再对比新旧值
-        lots = shared_data.tscode_lots_dict.get(shared_data.ts_code, 1)
-        if lots > 1:
-            try:
+    # 2. 临时手数 temp_lots（核心：只更新tscode_lots_dict，不碰default_lots_dict）
+    lot_val = None
+    if temp_lots_raw is not None:
+        try:
+            lot_val = int(temp_lots_raw)
+            if 1 <= lot_val <= 10:
+                with dict_rlock:
+                    shared_data.tscode_lots_dict[shared_data.ts_code] = lot_val
                 with variables_rlock:
-                    shared_data.tscode_lots_dict[shared_data.ts_code] = int(lots)
-                    shared_data.lot_size = lots
-                print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易手数变更为：{lots}手")
-            except (ValueError, TypeError):
-                print_context(f"❌[临时参数] lot_size 数值解析失败: {lots}")
-        if temp_profit is not None:
-            try:
-                tp_val = float(temp_profit) * lots
+                    shared_data.lot_size = lot_val
+                print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易手数变更为：{lot_val}手")
+                # 新增：自动刷新UI手数框（控件未定位/异常时仅告警，不中断后续临时参数同步）
+                try:
+                    set_lots()
+                except Exception as ui_err:
+                    print_context(f"⚠️[临时参数] UI手数框刷新失败：{ui_err}，仅内存生效")
+            else:
+                print_context(f"❌[临时参数] temp_lots={lot_val} 超出范围(1~10)，跳过")
+        except (ValueError, TypeError):
+            print_context(f"❌[临时参数] temp_lots 数值解析失败: {temp_lots_raw}")
+
+    # 3. 价格拉取频率
+    if temp_get_price_interval is not None:
+        try:
+            val = float(temp_get_price_interval)
+            with variables_rlock:
+                shared_data.get_price_interval = val
+            print_context(f"✅[临时参数热更新] 获取交易品种实时价格频率已变更为：{val}")
+        except (ValueError, TypeError):
+            print_context(f"❌[临时参数] temp_get_price_interval 解析失败: {temp_get_price_interval}")
+
+    # 4. 大盘方向 temp_direction
+    if temp_direction:
+        with variables_rlock:
+            shared_data.direction = temp_direction
+        print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]大盘走势已变更为：{temp_direction}")
+    else:
+        with variables_rlock:
+            print_context(f"[{shared_data.ts_code}]今日交易大盘方向（已选，未变更）：{shared_data.direction}")
+
+    # 5. 保本差值 temp_hold_value
+    if temp_hold_value is not None and float(temp_hold_value) > 1:
+        try:
+            hv = int(temp_hold_value)
+            with variables_rlock:
+                shared_data.hold_value = hv
+            print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易保本差值临时修改为：{hv},只能在下次交易时生效！")
+        except (ValueError, TypeError):
+            print_context(f"❌[临时参数] temp_hold_value 解析失败: {temp_hold_value}")
+
+    # 6. 冷却期 valid_trade_interval
+    if temp_valid_trade_interval is not None:
+        try:
+            val = float(temp_valid_trade_interval)
+            with variables_rlock:
+                shared_data.valid_trade_interval = val
+            print_context(f"✅[临时参数热更新] valid_trade_interval 更新为 {val}分钟 - (交易冷却期)")
+        except (ValueError, TypeError):
+            print_context(f"❌[临时参数] temp_valid_trade_interval 数值解析失败: {temp_valid_trade_interval}")
+
+    # 7. 临时止盈止损（注意：lot_val 优先用校验后的合法手数）
+    use_lots = lot_val if lot_val is not None else shared_data.tscode_lots_dict.get(shared_data.ts_code, 1)
+    if temp_profit is not None:
+        try:
+            tp_val = float(temp_profit) * use_lots
+            with variables_rlock:
                 shared_data.pre_profit = tp_val
                 shared_data.trade_menu_dict["pre_profit"] = tp_val
-                print_context(f"✅[临时参数热更新] [{lots}手{shared_data.ts_code}] pre_profit 更新为 {tp_val:.2f}")
-            except (ValueError, TypeError):
-                print_context(f"❌[临时参数] temp_profit 数值解析失败: {temp_profit}")
+            print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_profit 更新为 {tp_val:.2f}")
+        except (ValueError, TypeError):
+            print_context(f"❌[临时参数] temp_profit 数值解析失败: {temp_profit}")
+    # else:
+    #
+    #     with variables_rlock:
+    #         shared_data.pre_profit = 0
+    #     print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_profit 更新为 {0:.2f}")
 
-        # 持仓状态：temp_loss不为null，直接赋值
-        if temp_loss is not None:
-            try:
-                tl_val = float(temp_loss) * lots
+    if temp_loss is not None:
+        try:
+            tl_val = float(temp_loss) * use_lots
+            with variables_rlock:
                 shared_data.pre_loss = tl_val
                 shared_data.trade_menu_dict["pre_loss"] = tl_val
-                print_context(f"✅[临时参数热更新] [{lots}手{shared_data.ts_code}] pre_loss 更新为 {tl_val:.2f}")
-            except (ValueError, TypeError):
-                print_context(f"❌[临时参数] temp_loss 数值解析失败: {temp_loss}")
+            print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_loss 更新为 {tl_val:.2f}")
+        except (ValueError, TypeError):
+            print_context(f"❌[临时参数] temp_loss 数值解析失败: {temp_loss}")
+    # else:
+    #     with variables_rlock:
+    #         shared_data.pre_loss = 0
+    #     print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_loss 更新为 {0:.2f}")
+
+
+
 
 def load_config_pool(yaml_path: str):
     try:
@@ -271,32 +360,18 @@ def load_config_pool(yaml_path: str):
         print_context(f"❌ load_config_pool加载异常：{e}")
         return None
 
-def reload_config_pool(yaml_path: str = CFG_POOL_PATH) -> dict:
-    """热重载yaml策略，更新全局config_pool，外部可直接调用"""
+
+def reload_config_pool(yaml_path: str) -> dict | None:
+    """热重载指定yaml策略，缓存按文件路径隔离；加载失败保留旧策略"""
     global config_pool, _last_cfg_mtime
     new_pool = load_config_pool(yaml_path)
     # 只有加载不为空才更新全局池与时间戳；加载失败保留旧策略
     if new_pool:
-        config_pool = new_pool
-        _last_cfg_mtime = os.stat(yaml_path).st_mtime
+        config_pool[yaml_path] = new_pool
+        _last_cfg_mtime[yaml_path] = os.stat(yaml_path).st_mtime
         # =====新增：热加载成功后同步临时参数=====
         sync_temp_params(new_pool)
-    return config_pool
-
-def auto_reload_cfg_if_changed():
-    """检测cfg_pool.yaml文件是否被修改，变更则自动reload，无变更直接跳过"""
-    global _last_cfg_mtime
-    if not os.path.exists(CFG_POOL_PATH):
-        return
-    try:
-        mtime = os.stat(CFG_POOL_PATH).st_mtime
-        if mtime > _last_cfg_mtime:
-            print_context(f"\n[{datetime.now().strftime('%H:%M:%S')}] 🔍检测到cfg_pool.yaml已修改，执行热重载...")
-            reload_config_pool(CFG_POOL_PATH)
-    except Exception as e:
-        print_context(f"\n检测配置文件变更异常：{e}")
-
-
+    return new_pool
 
 
 def wait_position_filled(target_ts_code: str, max_wait_sec=60, poll_interval=1.0) -> bool:
@@ -448,7 +523,7 @@ def get_db_data(ts_code, k_minutes=None):
 
         if below_mask.any():
             today_max_low_open = round(low_diff[below_mask].max(), 2)
-            today_avg_low_open = round(low_diff[below_mask].mean(),2)
+            today_avg_low_open = round(low_diff[below_mask].mean(), 2)
         else:
             today_max_low_open = None
             today_avg_low_open = None
@@ -510,7 +585,6 @@ def get_db_data(ts_code, k_minutes=None):
     middle_session_from_median = calc_after_10am_stats(df, median_price)
     print_context(f"stats_median_base数据展示：\n{middle_session_from_median}")
 
-
     return {
         "总记录数": total_rows,
         "窗口记录数": ticks_per_window,
@@ -535,6 +609,7 @@ def get_db_data(ts_code, k_minutes=None):
         "中盘中位数": median_price,
         "中盘中位数据统计": middle_session_from_median
     }
+
 
 def rename_dict_keys(src_dict, mapping=None):
     if mapping is None:
@@ -741,8 +816,6 @@ def check_rule(rule_info: dict, merged_cond: list, market_ctx: dict, rule_name: 
             })
 
     # 打印该策略每一个条件明细（会同时打印公共条件的校验结果）
-
-
     print_context(f"--------策略[{rule_name}]条件明细-------- >>> [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]")
     for item in condition_detail:
         status = "✅满足" if item["result"] else "❌不满足"
@@ -772,9 +845,7 @@ def scan_all_rules(pool: dict, market_ctx: dict):
             res = eval(cc["expr"], market_ctx.copy())
             print_context(f"公共条件 expr={cc['expr']} → 结果={res}")
         except Exception as e:
-
             print_context(f"公共条件 expr={cc['expr']} → 异常:{e}")
-
 
     for rule_name, rule_data in pool.items():
         # 跳过公共条件key，不要当做策略解析
@@ -787,11 +858,10 @@ def scan_all_rules(pool: dict, market_ctx: dict):
             ok, fails, condition_detail = check_rule(rule_data, merged_cond, market_ctx, rule_name)
         except Exception as e:
             sound_warning()
-            print_context(f"严重警告：{'-'*30}策略[{rule_name}]条件明细{'-'*30}")
+            print_context(f"严重警告：{'-' * 30}策略[{rule_name}]条件明细{'-' * 30}")
             print_context(f"❌策略整体异常：{str(e)}")
             detail_map[rule_name] = (False, [{"expr": "", "reason": f"策略整体异常:{str(e)}", "actual": {}}], [])
             print("\n")
-
             continue
         # detail_map存储三元组 (ok, fails, condition_detail)
         detail_map[rule_name] = (ok, fails, condition_detail)
@@ -861,10 +931,10 @@ def select_best_trade_rule(ts_code: str, ctx=None):
     返回 (result_dict, detail_map)
     result_dict: {ts_code: {rule_id, priority, trade_params...}}，无命中返回 {}
     """
-    if is_cooling() or not trade_flag() or is_trade_status():
+    if is_cooling() or not is_trade_period() or is_trade_status():
         _r = []
-        if not trade_flag():
-            _r.append("非交易时段")
+        if not is_trade_period():
+            _r.append(f"非交易时段 - {datetime.datetime.now().strftime('%H:%M:%S')}")
         if is_cooling():
             try:
                 with shared_data.variables_rlock:
@@ -879,14 +949,21 @@ def select_best_trade_rule(ts_code: str, ctx=None):
         return {}, {}
     if ctx is None:
         ctx = get_market_ctx(ts_code)
-        # print_context(ctx)
-    hit_rules, detail_map = scan_all_rules(config_pool, ctx)  # type: ignore[index]
+
+    # =====按当前品种定位策略池（品种独立yaml，不存在则回退全局）=====
+    cfg_path = get_effective_cfg_path(ts_code)
+    current_pool = config_pool.get(cfg_path)
+    if current_pool is None:
+        print_context(f"⚠️ {ts_code} 对应策略文件 {os.path.basename(cfg_path)} 未加载，跳过本轮策略扫描")
+        return {}, {}
+
+    hit_rules, detail_map = scan_all_rules(current_pool, ctx)
 
     # ==========新增打印逻辑开始==========
     hit_count = len(hit_rules)
     print_context(f"[{ts_code}] 正在从条件池进行策略评估，评估结果 >>> 命中策略数：{hit_count}")
     for hit_rule_id in hit_rules:
-        r_data = config_pool.get(hit_rule_id, {})  # type: ignore[index]
+        r_data = current_pool.get(hit_rule_id, {})
         prio = r_data.get("priority", 0)
         print_context(f"  命中策略 -> rule_id:{hit_rule_id}, priority:{prio}")
     # ==========新增打印逻辑结束==========
@@ -897,10 +974,10 @@ def select_best_trade_rule(ts_code: str, ctx=None):
         print_context(f"[{ts_code}] 无最高优先级策略被选中")
         return {}, detail_map
 
-    rule_data = config_pool[best_rule_name]  # type: ignore[index]
+    rule_data = current_pool[best_rule_name]
 
-    trade_params_raw = rule_data.get("trade_params", {})  # type: ignore[index]
-    priority = rule_data.get("priority", 0)  # type: ignore[index]
+    trade_params_raw = rule_data.get("trade_params", {})
+    priority = rule_data.get("priority", 0)
 
     # 打印最终选中策略
     print_context(f"[{ts_code}] ✅已选最优策略:{best_rule_name}, priority:{priority}")
@@ -929,25 +1006,39 @@ def select_best_trade_rule(ts_code: str, ctx=None):
 
     return {ts_code: out}, detail_map
 
+
 def order(ts_code=None):
     # print_context(f"当前进程工作目录 os.getcwd() = {os.getcwd()}")
     # print_context(f"cfg_pool完整路径预期 = {CFG_POOL_PATH}")
-    global stop_flag, config_pool, _last_cfg_mtime
+    global stop_flag
     try:
         print_context("【ORDER】进入order函数")
         ts_code = ts_code if ts_code is not None else shared_data.ts_code
-        no_print = False
-
-        # 惰性初始化策略池，不在import阶段加载yaml
-        if config_pool is None:
-            print_context("【ORDER】首次初始化加载cfg_pool.yaml")
-            config_pool = load_config_pool(CFG_POOL_PATH)
-            if os.path.exists(CFG_POOL_PATH):
-                _last_cfg_mtime = os.stat(CFG_POOL_PATH).st_mtime
         no_print = 0
+        UI_CLICK_DELAY = 0.3
+
         while not stop_flag:
-            # 每轮循环开头自动检测yaml文件变更，热重载策略池
-            auto_reload_cfg_if_changed()
+            # ===================== 每轮按当前品种定位策略文件，并检测变更热重载 =====================
+            current_cfg_path = get_effective_cfg_path(ts_code)
+            try:
+                if os.path.exists(current_cfg_path):
+                    mtime = os.stat(current_cfg_path).st_mtime
+                    old_mtime = _last_cfg_mtime.get(current_cfg_path, 0.0)
+                    if current_cfg_path not in config_pool:
+                        print_context(f"【ORDER】首次初始化加载策略文件：{os.path.basename(current_cfg_path)}")
+                        reload_config_pool(current_cfg_path)
+                    elif mtime > old_mtime:
+                        print_context(f"\n[{datetime.now().strftime('%H:%M:%S')}] 🔍检测到【{os.path.basename(current_cfg_path)}】已修改，执行热重载...")
+                        reload_config_pool(current_cfg_path)
+            except Exception as e:
+                print_context(f"\n检测配置文件 {current_cfg_path} 变更异常：{e}")
+
+            current_pool = config_pool.get(current_cfg_path)
+            if current_pool is None:
+                print_context(f"⚠️ {ts_code} 策略文件 {os.path.basename(current_cfg_path)} 未加载成功，本轮跳过")
+                sleep(5)
+                continue
+            # =====================================================================================
 
             # ===================== 【新增】按当前user_type校验今日平仓上限 =====================
             current_user_type = getattr(shared_data, "user_type", 0)
@@ -958,7 +1049,7 @@ def order(ts_code=None):
                 continue
             # =================================================================================
 
-            cond_time = trade_flag()
+            cond_time = is_trade_period()
             cond_hold = is_trade_status()
             cooling = is_cooling()
             reasons = []
@@ -983,7 +1074,7 @@ def order(ts_code=None):
                 if signal_res:
                     params = signal_res[ts_code]
                     shared_data.strategy_id = params["rule_id"]
-                    rule_cfg = config_pool.get(params["rule_id"], {})
+                    rule_cfg = current_pool.get(params["rule_id"], {})
                     shared_data.trade_period = rule_cfg.get("trade_period", "")
                     trade_dir = params.get("trade_direction")
                     loss_price = params.get("loss_price")  # 止损价
@@ -991,7 +1082,7 @@ def order(ts_code=None):
                     rule_id = params["rule_id"]
 
                     ok_flag, fail_list, _ = detail_map[rule_id]
-                    rule_data = config_pool[rule_id]
+                    rule_data = current_pool[rule_id]
                     rule_comment = rule_data.get("comment", "无策略描述")
                     if ok_flag:
                         print_context(f"[{datetime.now().strftime('%H:%M:%S')}]✅命中策略:{rule_id}｜策略说明：{rule_comment}，全部条件校验通过")
@@ -1020,7 +1111,7 @@ def order(ts_code=None):
                             use_strat_pre_setting = True
 
                         # --------------进入下单分支立刻上锁，防止本轮循环两次触发下单操作-------------------------------------------------------------------
-                        with variables_rlock:
+                        with shared_data.variables_rlock:
                             if shared_data.ui_busy:
                                 print_context("⚠️ui正在处理委托，跳过本次开仓，防止重复下单")
                                 continue
@@ -1028,6 +1119,55 @@ def order(ts_code=None):
                             shared_data.valid_time = datetime.now() + timedelta(
                                 minutes=shared_data.valid_trade_interval)
                         try:
+                            # ===================== 下单前：强制校验并设置期货代码控件 =====================
+                            with shared_data.ctrl_rlock:
+                                code_ctrl = shared_data.ths_common_control['期货代码']
+                                lock_ctrl = shared_data.ths_common_control["商品锁"]
+                            window = shared_data.trade_window
+                            current_code = code_ctrl.window_text().strip()
+
+                            if current_code != ts_code:
+                                # 代码不一致，需要修改
+                                if not code_ctrl.is_enabled():
+                                    lock_ctrl.click_input()
+                                    sleep(UI_CLICK_DELAY)
+                                    print_context(f"【品种预校验】代码框锁定，先解锁，准备写入 {ts_code}")
+
+                                write_ok = False
+                                try:
+                                    code_ctrl.set_text(ts_code)
+                                    sleep(UI_CLICK_DELAY)
+                                    if code_ctrl.window_text().strip() == ts_code:
+                                        write_ok = True
+                                        print_context(f"【品种预校验】set_text成功写入品种：{ts_code}")
+                                    else:
+                                        print_context(f"【品种预校验】set_text写入后校验不匹配，降级simulate_input")
+                                except Exception as e:
+                                    print_context(f"【品种预校验】set_text异常 {repr(e)}，降级simulate_input")
+
+                                if not write_ok:
+                                    simulate_input(ctrl=code_ctrl, window=window, value=ts_code)
+                                    sleep(UI_CLICK_DELAY)
+                                    print_context(f"【品种预校验】simulate_input执行输入：{ts_code}")
+
+                                # 输入完成锁定
+                                lock_ctrl.click_input()
+                                sleep(UI_CLICK_DELAY)
+                            else:
+                                # 代码已经一致，保证锁定
+                                if code_ctrl.is_enabled():
+                                    lock_ctrl.click_input()
+                                    sleep(UI_CLICK_DELAY)
+                                    print_context(f"【品种预校验】品种已是{ts_code}，未锁定，已锁定")
+                                else:
+                                    print_context(f"【品种预校验】品种已是{ts_code}，已锁定，无需操作")
+
+                            # 最终强校验，代码不对直接阻断下单
+                            final_code = code_ctrl.window_text().strip()
+                            if final_code != ts_code:
+                                raise RuntimeError(f"【下单阻断】期货代码控件校验失败！控件:{final_code} 目标:{ts_code}")
+                            # ===========================================================================
+
                             # 根据trade_dir点击多空控件同时返回即时交易价
                             cur_price = auto_trade(trade_dir)
 
@@ -1115,7 +1255,7 @@ def order(ts_code=None):
                                 candidate_B = shared_data.pre_profit * 0.9 / coefficient
 
                             # ---------------- temp_hold_value 优先逻辑【新增】----------------
-                            temp_params = config_pool.get("temp_params", {})
+                            temp_params = current_pool.get("temp_params", {})
                             temp_hold_val = temp_params.get("temp_hold_value", 0)
                             if (temp_hold_val or 0) > 0:
                                 pick_spread = temp_hold_val
@@ -1133,7 +1273,7 @@ def order(ts_code=None):
                             )
 
                             # =====新规则保本差值计算方法=====
-                            temp_params = config_pool.get("temp_params", {})
+                            temp_params = current_pool.get("temp_params", {})
                             temp_hold_val = temp_params.get("temp_hold_value", 0)
                             if temp_hold_val is None:
                                 temp_hold_val = 0
@@ -1146,15 +1286,16 @@ def order(ts_code=None):
                                 else:
                                     pick_spread = 0
                                 print_context(
-                                    f"📐保本差值【固定止盈分支】：pre_profit={shared_data.pre_profit:.2f}, coefficient={coefficient}, lot_size={lot_size} → pick_spread={pick_spread:.2f}")
+                                    f"📐保本差值【固定止盈分支】：pre_profit={shared_data.pre_profit:.2f}, coefficient={coefficient}, lot_size={lot_size} → pick_spread={pick_spread:.2f}"
+                                )
                             else:
                                 # 无有效固定止盈：使用temp_hold_value，0/空则不启用保本
                                 pick_spread = temp_hold_val
                                 print_context(
-                                    f"📐保本差值【临时参数分支】：pre_profit无有效值，使用temp_hold_value={temp_hold_val}")
+                                    f"📐保本差值【临时参数分支】：pre_profit无有效值，使用temp_hold_value={temp_hold_val}"
+                                )
 
                             print_context(f"📌策略已配置pre_profit/pre_loss，使用策略原始云参数，保本值由盈亏计算")
-
                             shared_data.hold_value = final_cloud_break
                             shared_data.loss_profit_param["云止损单"] = final_cloud_loss
                             shared_data.loss_profit_param["云止盈单"] = final_cloud_profit
@@ -1173,14 +1314,12 @@ def order(ts_code=None):
                             )
                             print_context(f"{set_msg}")
 
-                            # =====================【重点修改】删掉order里面所有持仓面板点击定位代码！！=====================
                             # 持仓行查找、右键云单全部交给 connect_ths.set_loss_profit 内部实现
                             try:
-                                # 直接调用，不再手动切持仓Tab
                                 set_loss_profit()
                             except Exception as e:
                                 print_context(f"⚠️调用set_loss_profit设置云条件单异常：{str(e)}")
-                            # ==========================================================================================
+
                         except Exception as e:
                             # 捕获auto_trade及后续下单业务异常
                             err_txt = f"order内下单业务异常：{str(e)}\n{traceback.format_exc()}"
@@ -1188,36 +1327,35 @@ def order(ts_code=None):
                             sleep(1)
                         finally:
                             # 无论下单成功/失败，释放ui_busy
-                            with variables_rlock:
+                            with shared_data.variables_rlock:
                                 shared_data.ui_busy = False
                     else:
                         print_context("参数不全，跳过本次下单")
                 sleep(5)
             except Exception as e:
-                err_txt = f"order线程顶层异常：{str(e)}\n{traceback.format_exc()}"
+                err_txt = f"order线程内层循环异常：{str(e)}\n{traceback.format_exc()}"
                 print(err_txt, flush=True)
                 sleep(1)
+        # end while
     except Exception as e:
         err_txt = f"order线程顶层异常：{str(e)}\n{traceback.format_exc()}"
         print(err_txt, flush=True)
-
-
+        sleep(1)
 
 if __name__ == "__main__":
-    pass
-    exit()
-    from core.connect_ths import local_control
+    reset_temp_params_in_yaml(ts_code="m2701")
+    # exit()
+    # from core.connect_ths import local_control
 
-    shared_data.ts_code = "c2701"
-    res = get_market_ctx()
-    print(res)
+    # shared_data.ts_code = "m2701"
+    # res = get_market_ctx(ts_code=shared_data.ts_code)
+    # print(res)
     # local_control()
     # select_best_trade_rule(ts_code='m2701')
     # order()
     exit()
 
-
-    # reset_temp_params_in_yaml()
+    # reset_temp_params_in_yaml("c2701")
     try:
         res = get_market_ctx()
         print("get_market_ctx 返回：", res)

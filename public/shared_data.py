@@ -70,8 +70,8 @@ pre_loss = 0  # 手动设置固定止损值
 hold_value = 0  # 手动设置云保本值（取价差值）
 target_days = 15  # 从tu_share获取ts_code历史行情数据（天数）
 lot_size = 1  # 期货买卖手数，默认值1，不同商品规定必须最少多少手
-tscode_lots_dict = {}  # 常用交易期货品种的手数设置
-default_lots_dict = {"m": 1, "c": 1, "ma": 1, "jd": 1}  #
+tscode_lots_dict = {}  # 当日交易期货品种的手数设置
+default_lots_dict = {"m": 1, "c": 1, "ma": 3, "jd": 2}  # 这里是券商规定的最少手数，当修改策略文件时也可自定义当日品种的交易手数，但必须是大于等默认手数值。
 direction_dict = {}  # 期货品种大盘走势字典，品种来源于：quote_list = {"m2611", "c2611", "jd2611"}
 direction = direction_dict.get(ts_code, "sideways")  # 如果有专业推荐，直接写买多-Rise、卖空-Fall，否则由历史数据与今日开盘价来确定多空方向
 
@@ -260,7 +260,7 @@ def is_trade_status() -> bool:
     # 【关键修复】无论走哪个分支，统一返回has_pos
     return has_pos
 
-def trade_flag() -> bool:  # 判断是否在合法的交易时间段内
+def is_trade_period() -> bool:  # 判断是否在合法的交易时间段内
     now = datetime.now()
     hour = now.hour
     minute = now.minute
@@ -287,7 +287,7 @@ def trade_flag() -> bool:  # 判断是否在合法的交易时间段内
 def is_around(checked_value, target_value, error_range=5):  # 检测坐标位置函数,定位窗口控件时需用
     return (target_value - error_range) <= checked_value <= (target_value + error_range)
 
-def click_position(rect_tuple, settle_wait: float = 0.2, post_click_wait: float = 0.15, stable_threshold: int = 2, max_wait_timeout: float = 3.0):
+def click_position_ctrl(rect_tuple, settle_wait: float = 0.2, post_click_wait: float = 0.15, stable_threshold: int = 2, max_wait_timeout: float = 3.0):
     """
     点击矩形控件中心，内置：等待鼠标稳定 + 移动 + 分段按下抬起 + 超时保护
     :param rect_tuple: (left, top, right, bottom)
@@ -476,31 +476,52 @@ def simulate_input(window, ctrl, value):
         return False
     return True
 
-def set_lots(window=None, fut_ctrl=None, fut_lots=1):
-    # print_context(f"[调试1] set_lots被调用！当前品种ts_code={ts_code}")
-    # print_context(f"[调试2] 手数字典当前全部内容={tscode_lots_dict}")
+
+def set_lots():
     global ts_code
     window = trade_window
-    fut_ctrl = ths_common_control["手数"][0]
+    # 安全取控件，不存在直接返回None
+    lot_ctrl_list = ths_common_control.get("手数")
+    if not lot_ctrl_list:
+        print_context(f"⚠️[set_lots] ths_common_control 找不到【手数】控件，跳过UI填充，仅内存生效")
+        return
+    fut_ctrl = lot_ctrl_list[0]
 
-    
+    # 读取界面当前合约（控件缺失/读取异常时回退到全局 ts_code，避免 KeyError 中断）
+    code_ctrl_list = ths_common_control.get("期货代码")
+    ui_code = ""
+    if code_ctrl_list and len(code_ctrl_list) > 0:
+        try:
+            ui_code = code_ctrl_list[0].window_text().strip()
+        except Exception:
+            ui_code = ""
     with variables_rlock:
-        ts_code = ths_common_control["期货代码"][0].window_text().strip()
-        # tscode_lots_dict[ts_code] = int(fut_ctrl.window_text())
+        if ui_code:
+            ts_code = ui_code
+    print_context(f"[set_lots DEBUG] 界面读到合约：{ts_code}")
+
     with dict_rlock:
-        fut_lots = tscode_lots_dict.get(ts_code, default_lots_dict.get(ts_code[:-4], 1))
-    print_context(f"set_lots被调用！当前品种ts_code:{ts_code} 本次计算出的目标手数={tscode_lots_dict}")
-    if any([window is None, fut_ctrl is None]):
-        fut_lots = 1
-        print_context("设置交易手数不成功，使用默认值：1")
+        old_cache_val = tscode_lots_dict.get(ts_code, "不存在")
+        prefix = ts_code[:-4] if len(ts_code) >= 4 else ""
+        default_val = default_lots_dict.get(prefix, 1)
+        fut_lots = tscode_lots_dict.get(ts_code, default_val)
+    print_context(f"[set_lots DEBUG] 前缀:{prefix} 缓存原值:{old_cache_val} 目标手数:{fut_lots}")
+
+    if fut_lots < 1 or fut_lots > 10:
+        print_context(f"[set_lots DEBUG] 手数 {fut_lots} 超出范围，跳过设置")
         return
 
-    if 10 >= fut_lots > 1:
-        simulate_input(ctrl=fut_ctrl, window=window, value=fut_lots)  # 模拟输入
-        fut_ctrl.type_keys("{ENTER}")
-        sleep(0.2)
-        with dict_rlock:
-            tscode_lots_dict.update({ts_code: fut_lots})
+    print_context(f"[set_lots DEBUG] 准备输入 {fut_lots} 手")
+    simulate_input(ctrl=fut_ctrl, window=window, value=str(fut_lots))
+    fut_ctrl.type_keys("{ENTER}")
+    sleep(0.2)
+
+    with dict_rlock:
+        tscode_lots_dict[ts_code] = fut_lots
+    print_context(f"[set_lots DEBUG] 今日期货交易目标：{ts_code} -> {fut_lots}手！")
+
+
+
 
 
 def get_data_cache_dir(marker=None, folder: int=0):

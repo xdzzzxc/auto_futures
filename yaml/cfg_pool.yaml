@@ -7,12 +7,12 @@ common_conditions:
 temp_params:
   temp_profit:
   temp_loss:
-  valid_trade_interval: 2
+  valid_trade_interval: 4
   temp_lots: 1
   temp_hold_value:
-  temp_direction: sideways
+  temp_direction:
   temp_get_price_interval: 1
-  change_future_code:
+  trade_future_code: c2701
 
 strategy_001:
   comment: 开盘下单配置参数>9:00-9:05 21:00-21:05,大盘rise或者sideways,高开且K线为rise则买多并设置止盈固定值
@@ -41,24 +41,24 @@ strategy_001:
     loss_price: "history_support"
 
 strategy_002:
-  comment: 开盘下单配置参数>9:00-9:15 21:-21:15,大盘fall或sideways,低开且K线为fall则卖空并设置止盈固定值
+  comment: 开盘下单配置参数>9:00-9:05 21:00-21:05,大盘rise或者sideways,高开且K线为rise则买多并设置止盈固定值
   enable: true
   trade_period: 第一交易时段-开盘
   priority: 1000
   conditions:
-    - expr: 'market_trend == "fall" or market_trend == "sideways"'
+    - expr: 'market_trend == "rise" or market_trend == "sideways"'
+      enable: true
     - expr: '(hour == 9 and minute < 15) or (hour == 21 and minute < 15)'
-    - expr: '(today_open <= pre_settle_hist) or (today_open <= pre_close)'
+      enable: true
+      desc: "限制在开盘的15分钟内下单"
+    - expr: '(today_open >= pre_settle_hist) or (today_open >= pre_close)'
+      enable: true
     - expr: 'latest_k_trend == "fall"'
-    - expr: 'last_price > today_open - (history_min_low_open or round(history_avg_low_open
-        / 2))'
   trade_params:
     trade_direction: '"fall"'
-    pre_profit: "min(max((history_avg_low_open or 0)*coefficient, 50), 200) + (trade_fee
-      or 0) * 2"
-    pre_loss: "max(abs(((history_resistance or 0) - (last_price or 0)) * coefficient),
-      1000)"
-    profit_price: "today_open - round((history_avg_low_open + history_max_low_open)/2)"
+    pre_profit: 50
+    pre_loss:
+    profit_price: 'trade_price + 5'                                                                         # 注释
     loss_price: "history_resistance"
 
 strategy_003:
@@ -268,4 +268,25 @@ strategy_014:
     profit_price: "last_price - 10"
     loss_price: "0"
 
-change_future_code: m2701
+strategy_015:
+  comment: 开盘1分钟内策略,9:01前或21:01前,K线涨跌跟随K线方向,固定50点止盈,不设固定止损
+  enable: true
+  trade_period: 第一交易时段-开盘
+  priority: 900
+  conditions:
+    - expr: '(hour == 9 and minute < 1) or (hour == 21 and minute < 1)'
+      enable: true
+      desc: "开盘1分钟以内:9:01前 / 21:01前"
+    - expr: 'ticks_per_window >= 3'
+      enable: true
+      desc: "窗口记录数不少于3条"
+    - expr: 'latest_k_trend == "rise" or latest_k_trend == "fall"'
+      enable: true
+      desc: "最新K线为上涨或下跌,排除横盘"
+  trade_params:
+    trade_direction: 'latest_k_trend'
+    pre_profit: '50 + trade_fee * 2'
+    pre_loss: 0
+    profit_price: 'trade_price + (pre_profit / 10) if latest_k_trend == "rise" else
+      trade_price - (pre_profit / 10)'
+

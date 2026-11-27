@@ -1,18 +1,21 @@
-from datetime import datetime
-from pywinauto import Application, mouse, findwindows
-from time import sleep
-from public.close_ad_window import close_ad_windows
-import time
 import random
-from pywinauto.controls.uiawrapper import UIAWrapper
-import psutil
-from public import shared_data
-from public.shared_data import (simulate_input, trade_flag, is_trade_status,
-                                set_lots, click_position, condition_control, connect_ths)
-from tools.set_cloud_bills import set_cloud_bills
-from tools.play_alert import *
-from tools import unlock_mouse
 import threading
+import time
+from datetime import datetime
+from time import sleep
+from typing import Tuple
+
+import psutil
+from pywinauto import Application, mouse
+from pywinauto.controls.uiawrapper import UIAWrapper
+from pywinauto.keyboard import send_keys
+
+from public import shared_data
+from public.close_ad_window import close_ad_windows
+from public.shared_data import (simulate_input, click_position_ctrl, is_trade_period, is_trade_status)
+from tools import unlock_mouse
+from tools.play_alert import *
+from tools.set_cloud_bills import set_cloud_bills
 
 _ths_watchdog_ui_lock = threading.Lock()
 
@@ -24,14 +27,15 @@ login_ctrl = {'期货户': (1663, 1019, 1697, 1035), '选择用户': (862, 502, 
               }
 user_name_dict = {0: "模拟用户", 1: "期货用户"}
 subwindow = None
-
-ths_common_ctrls_dict = {'用户名': (18, 721, 155, 738, "模拟交易国泰君安"), '权益': (165, 719, 256, 739, "权益"),
-                         '可用资金': (271, 719, 390, 739, ""), '商品锁': (287, 797, 303, 813, ""),
+ctrl_mapping = {}
+# '条件单': (272, 988, 311, 1007, ""),
+ths_common_ctrls_dict = {'用户名': (18, 721, 155, 738, "模拟交易 国泰君安"), '权益': (165, 719, 256, 739, "权益"),
+                         '可用资金': (271, 719, 390, 739, "可用资金"), '商品锁': (287, 797, 303, 813, ""),
                          '期货代码': (214, 796, 286, 813, ""), '即时价格': (245, 836, 281, 853, ""),
-                         '平仓': (458, 863, 490, 884, ""), '盈亏': (213, 923, 454, 962, ""),
-                         '保证金': (213, 945, 426, 962, ""), '条件单': (272, 988, 311, 1007, ""),
+                         '平仓': (458, 863, 490, 884, ""), '盈亏': (213, 923, 454, 962, "手 仓"),
+                         '保证金': (213, 945, 426, 962, ""),
                          '买多': (243, 863, 275, 884, ""), '卖空': (350, 863, 382, 884, ""),
-                         '手数': (321, 793, 92, 24, "")}
+                         '手数': (321, 793, 413, 817, ""), '持仓': (534, 747, 574, 766, "")}
 
 exchange_ctrl_dict = {"上期所": (), "大商所": (), "郑商所": (), "上能源": (), "广期所": ()}
 
@@ -87,9 +91,8 @@ def is_win_valid(win) -> bool:
         return False
 
 
-def is_around(checked_value, target_value, error_range=4):
-    return (target_value - error_range) <= checked_value <= (target_value + error_range)
-
+def is_around_ctrl(target_value, checked_value, error_range=4):
+    return abs(target_value - checked_value) <= error_range
 
 def start_ths():
     """启动同花顺并自动完成全套登录，全程自动化无需人工操作"""
@@ -296,12 +299,13 @@ def check_ths_status():
 
 def local_control():
     missing_ctrls = 0  # 用来在定位完控件后统计检测未定位到的控件数量
-    try_max = 10
+    max_wait_sec = 30  # 控件定位轮询封顶时长（秒），超时后按现有逻辑继续，不抛异常
     try_count = 0
+    scan_total_start = time.perf_counter()
     local_control_count = len(ths_common_ctrls_dict)
     ths_window = None
     none_count = 0
-    ctrl_mapping = {}
+    global ctrl_mapping
     for key in ths_common_ctrls_dict.keys():
         ctrl_mapping[key] = None
 
@@ -329,7 +333,7 @@ def local_control():
     else:
         ths_window = shared_data.trade_window
 
-    while try_count < try_max:
+    while time.perf_counter() - scan_total_start < max_wait_sec:
         # ========== 嵌入耗时统计 ==========
         scan_start = time.perf_counter()
         all_ctrls = ths_window.descendants()
@@ -337,7 +341,7 @@ def local_control():
         all_ctrls = [c for c in all_ctrls if c.is_visible]
         scan_end = time.perf_counter()
         scan_cost = scan_end - scan_start
-        print_context(f"> [扫描轮次{try_count+1}] descendants遍历耗时:{scan_cost:.3f}s, 读取控件总数:{len(all_ctrls)}")
+        print(f"\r> [扫描轮次{try_count+1}] descendants遍历耗时:{scan_cost:.3f}s, 读取控件总数:{len(all_ctrls)}", flush=True, end="")
         # ==================================
 
         for num, ctrl in enumerate(all_ctrls):
@@ -346,48 +350,54 @@ def local_control():
                 win_txt = ctrl.window_text()
                 l, t, r, b = rect.left, rect.top, rect.right, rect.bottom
                 rect_tuple = (l, t, r, b)
-                if is_around(ths_common_ctrls_dict["条件单"][0], l) and is_around(ths_common_ctrls_dict["条件单"][1], t):
-                    if ctrl_mapping['条件单'] is None:
-                        ctrl_mapping['条件单'] = [ctrl, rect_tuple, win_txt]
-                if is_around(ths_common_ctrls_dict["手数"][0], l) and is_around(ths_common_ctrls_dict["手数"][1], t):
+                # if is_around_ctrl(ths_common_ctrls_dict["条件单"][0], l) and is_around_ctrl(ths_common_ctrls_dict["条件单"][1], t):
+                #     if ctrl_mapping['条件单'] is None:
+                #         ctrl_mapping['条件单'] = [ctrl, rect_tuple, win_txt]
+                _lots = ths_common_ctrls_dict["手数"]
+                if (is_around_ctrl(_lots[0], l, error_range=12) and is_around_ctrl(_lots[1], t, error_range=12)
+                        and is_around_ctrl(_lots[2], r, error_range=12) and is_around_ctrl(_lots[3], b, error_range=12)):
                     if ctrl_mapping['手数'] is None:
-                        ctrl_mapping['手数'] = [ctrl, rect_tuple, win_txt]
+                        ctrl_mapping['手数'] = ctrl
                 if all(key in win_txt for key in ["保证金", "每手"]):
                     if ctrl_mapping['保证金'] is None:
-                        ctrl_mapping['保证金'] = [ctrl, rect_tuple, win_txt]
-                if is_around(ths_common_ctrls_dict["平仓"][0], l) and is_around(ths_common_ctrls_dict["平仓"][1], t):
+                        ctrl_mapping['保证金'] = ctrl
+                if is_around_ctrl(ths_common_ctrls_dict["平仓"][0], l) and is_around_ctrl(ths_common_ctrls_dict["平仓"][1], t):
                     if ctrl_mapping['平仓'] is None:
-                        ctrl_mapping['平仓'] = [ctrl, rect_tuple, win_txt]
+                        ctrl_mapping['平仓'] = ctrl
                 if any(key in win_txt for key in ["模拟交易", "国泰君安"]):
                     if ctrl_mapping['用户名'] is None:
-                        ctrl_mapping['用户名'] = [ctrl, rect_tuple, win_txt]
+                        ctrl_mapping['用户名'] = ctrl
                 if "权益" in win_txt:
                     if ctrl_mapping['权益'] is None:
-                        ctrl_mapping['权益'] = [ctrl, rect_tuple, win_txt]
+                        ctrl_mapping['权益'] = ctrl
                 if "可用资金" in win_txt:
                     if ctrl_mapping['可用资金'] is None:
-                        ctrl_mapping['可用资金'] = [ctrl, rect_tuple, win_txt]
-                if is_around(ths_common_ctrls_dict["买多"][0], l) and is_around(ths_common_ctrls_dict["买多"][1], t):
+                        ctrl_mapping['可用资金'] = ctrl
+                if is_around_ctrl(ths_common_ctrls_dict["买多"][0], l) and is_around_ctrl(ths_common_ctrls_dict["买多"][1], t):
                     if ctrl_mapping['买多'] is None:
-                        ctrl_mapping['买多'] = [ctrl, rect_tuple, win_txt]
-                if is_around(ths_common_ctrls_dict["卖空"][0], l) and is_around(ths_common_ctrls_dict["卖空"][1], t):
+                        ctrl_mapping['买多'] = ctrl
+                if is_around_ctrl(ths_common_ctrls_dict["卖空"][0], l) and is_around_ctrl(ths_common_ctrls_dict["卖空"][1], t):
                     if ctrl_mapping['卖空'] is None:
-                        ctrl_mapping['卖空'] = [ctrl, rect_tuple, win_txt]
-                if is_around(ths_common_ctrls_dict["商品锁"][0], l) and is_around(ths_common_ctrls_dict["商品锁"][1], t):
+                        ctrl_mapping['卖空'] = ctrl
+                if is_around_ctrl(ths_common_ctrls_dict["商品锁"][0], l) and is_around_ctrl(ths_common_ctrls_dict["商品锁"][1], t):
                     if ctrl_mapping['商品锁'] is None:
-                        ctrl_mapping['商品锁'] = [ctrl, rect_tuple, win_txt]
-                if is_around(ths_common_ctrls_dict["盈亏"][0], l) and is_around(ths_common_ctrls_dict["盈亏"][1], t):
+                        ctrl_mapping['商品锁'] = ctrl
+                if is_around_ctrl(ths_common_ctrls_dict["盈亏"][0], l) and is_around_ctrl(ths_common_ctrls_dict["盈亏"][1], t):
                     if ctrl_mapping['盈亏'] is None:
-                        ctrl_mapping['盈亏'] = [ctrl, rect_tuple, win_txt]
-                if is_around(ths_common_ctrls_dict["期货代码"][0], l) and is_around(ths_common_ctrls_dict["期货代码"][1], t):
+                        ctrl_mapping['盈亏'] = ctrl
+                if is_around_ctrl(ths_common_ctrls_dict["期货代码"][0], l) and is_around_ctrl(ths_common_ctrls_dict["期货代码"][1], t):
                     if ctrl_mapping['期货代码'] is None:
                         child_edits = ctrl.children(control_type="Edit")
                         if len(child_edits) > 0:
                             real_edit = child_edits[0]
-                            ctrl_mapping['期货代码'] = [real_edit, rect_tuple, real_edit.window_text()]
-                if is_around(ths_common_ctrls_dict["即时价格"][0], l, error_range=15) and is_around(ths_common_ctrls_dict["即时价格"][1], t):
+                            ctrl_mapping['期货代码'] = real_edit
+                            print(f"ctrl.window_text():{ctrl.window_text()}")
+                if is_around_ctrl(ths_common_ctrls_dict["即时价格"][0], l, error_range=15) and is_around_ctrl(ths_common_ctrls_dict["即时价格"][1], t):
                     if ctrl_mapping['即时价格'] is None:
-                        ctrl_mapping['即时价格'] = [ctrl, rect_tuple, win_txt]
+                        ctrl_mapping['即时价格'] = ctrl
+                if is_around_ctrl(ths_common_ctrls_dict["持仓"][0], l) and is_around_ctrl(ths_common_ctrls_dict["持仓"][1], t) and is_around_ctrl(ths_common_ctrls_dict["持仓"][2], r) and is_around_ctrl(ths_common_ctrls_dict["持仓"][3], b):
+                    if ctrl_mapping['持仓'] is None:
+                        ctrl_mapping['持仓'] = ctrl
             except Exception:
                 continue
 
@@ -400,70 +410,60 @@ def local_control():
             break
         else:
             pass
-        print_context(f"\r正在定位应用所需的控件：{local_control_count - none_count} - {[k for k, v in ctrl_mapping.items() if v is not None]}")
+        print(f"\r正在定位应用所需的控件：{local_control_count - none_count} - {[k for k, v in ctrl_mapping.items() if v is not None]}", flush=True, end="")
         try_count += 1
         sleep(0.3)
-    # ============新增：单独定位【持仓】tab控件，不依赖坐标============
-    ctrl_mapping['持仓'] = None
-    ctrl_mapping['撤单'] = None
-    try:
-        # 移除固定control_type="Text"，兼容Button/Text两种类型
-        pos_ctrl = ths_window.child_window(title="持仓")
-        if pos_ctrl.exists(timeout=1):
-            # pos_ctrl.click_input()
-            rect_tuple = (pos_ctrl.rectangle().left, pos_ctrl.rectangle().top,
-                          pos_ctrl.rectangle().right,
-                          pos_ctrl.rectangle().bottom)
-            win_txt = pos_ctrl.window_text()
-            # 和其他控件格式对齐：[ctrl对象,坐标元组,文本]
-            ctrl_mapping["持仓"] = [pos_ctrl, rect_tuple, win_txt]
-    except Exception:
-        print_context(f"本次启动同花顺交易软件时尚未定位到[持仓]控件！")
-    missing_ctrls = [k for k, v in ctrl_mapping.items() if v is None]
-    none_count = len(missing_ctrls)
-    if none_count > 0:
-        print_context(f"未定位到[撤单]控件，后续程序需要时会补定位！ 缺失控件列表[共缺失{none_count}个]:{missing_ctrls}")
-        # exit(0)
+
+    # 轮询超时仍有控件未定位到时，打印缺失清单（不中断后续流程，沿用原有降级逻辑）
+    still_missing = [k for k, v in ctrl_mapping.items() if v is None]
+    if still_missing:
+        elapsed_sec = round(time.perf_counter() - scan_total_start, 2)
+        print_context(f"⚠️ 控件定位已达{max_wait_sec}秒封顶，仍未定位到：{still_missing}（已耗时{elapsed_sec}s）")
+    print_context(f"【DEBUG-local_control结束】ctrl_mapping keys: {list(ctrl_mapping.keys())}\n{ctrl_mapping}")
+
     shared_data.ths_common_control = ctrl_mapping
 
     # 在期货代码框输入交易品种代码并锁定
-    code_ctrl = shared_data.ths_common_control['期货代码'][0]
-    lock_ctrl = shared_data.ths_common_control["商品锁"][0]
+    code_ctrl = shared_data.ths_common_control['期货代码']
+    lock_ctrl = shared_data.ths_common_control["商品锁"]
     window = UIAWrapper(shared_data.trade_window.element_info)
     ts_code = shared_data.ts_code or list(shared_data.quote_list)[0]
 
-    # 将拟交易的期货品种代码输入到期货代码控件内，同时运用锁控件锁定该期货代码控件以防误操作导致读取的即时价格错乱。
     UI_CLICK_DELAY = 0.3  # 设定UI操作的时间间隔
     current_code = code_ctrl.window_text().strip()
 
     if current_code == ts_code:
-        # 代码一致，检查是否锁定
+        # 品种代码已经是目标代码，只保证锁定
         if code_ctrl.is_enabled():
-            # 可编辑=未锁定，点击锁定
+            # 可编辑 = 未锁定，点击锁定
             lock_ctrl.click_input()
             sleep(UI_CLICK_DELAY)
             print_context(f"品种代码已是{ts_code}，已执行锁定操作")
-        # else:
-        #     print_context(f"品种代码已是{ts_code}，已锁定，无需操作")
+        else:
+            # 不可编辑 = 已锁定，无需操作
+            print_context(f"品种代码已是{ts_code}，当前已锁定，跳过")
     else:
-        # 代码不一致，需要修改代码
+        # 代码不一致，需要修改品种代码
         if not code_ctrl.is_enabled():
-            # 当前锁定，先解锁
+            # 当前处于锁定状态，先解锁
             lock_ctrl.click_input()
             sleep(UI_CLICK_DELAY)
-        # 此时已经解锁可编辑，输入代码
+            print_context(f"代码框已锁定，执行解锁，准备输入{ts_code}")
+
+        # 此时控件处于可编辑状态，输入目标品种代码
         simulate_input(ctrl=code_ctrl, window=window, value=ts_code)
         sleep(UI_CLICK_DELAY)
-        # 输入完成，锁定
+        print_context(f"已输入品种代码：{ts_code}")
+
+        # 输入完成，强制锁定代码控件
         lock_ctrl.click_input()
         sleep(UI_CLICK_DELAY)
-        # 校验输入结果，防止输入失败
-        after_code = code_ctrl.window_text().strip()
-        # if after_code != ts_code:
-        #     raise Exception(f"品种代码输入校验失败，预期:{ts_code},实际:{after_code}")
         print_context(f"您拟将交易的期货品种代码是：{ts_code}，程序已将其锁定，请在开盘或开市后再次确认！")
+
     # 设置期货品种的交易手数
-    set_lots()
+    # lock_contract_and_set_lots_thread = threading.Thread(target=lock_contract_and_set_lots, name="MainMonitorThread", daemon=True)
+    # lock_contract_and_set_lots_thread.start()
+
 
 
 def set_loss_profit(param: dict = None):
@@ -537,7 +537,7 @@ def set_loss_profit(param: dict = None):
 
     # 持仓面板常驻，仅一次坐标点击切到持仓Tab
     try:
-        click_position(rect_tuple=(534, 747, 574, 766))
+        click_position_ctrl(rect_tuple=(534, 747, 574, 766))
         sleep(0.5)
         # print_context(f"[{fut_code}] ✅ 坐标点击持仓面板完成，开始等待成交后持仓行出现")
     except Exception as e:
@@ -690,12 +690,237 @@ def local_special_ctrl(window=None):
     for k, item in enumerate(ctrl):
         print(f"{k}: {item.window_text()} > {item.rectangle()}")
 
+def local_single_ctrl(ctrl_name: str, max_time: float = 10.0) -> UIAWrapper | None:
+    ths_window = shared_data.trade_window
+    if ths_window is None:
+        local_control()
+        ths_window = shared_data.trade_window
+
+    if ctrl_name not in ths_common_ctrls_dict:
+        print_context(f"控件配置不存在：{ctrl_name}")
+        return None
+
+    cfg: Tuple[int, int, int, int, str] = ths_common_ctrls_dict[ctrl_name]
+    start_time = time.perf_counter()
+    next_run = start_time
+
+    with shared_data.ctrl_rlock:
+        # 缓存命中校验
+        if ctrl_name in ctrl_mapping and ctrl_mapping[ctrl_name] is not None:
+            try:
+                c = ctrl_mapping[ctrl_name]
+                if c.is_visible:
+                    return c
+            except Exception:
+                print_context(f"缓存控件已失效，程序准备重新定位查找 - {ctrl_name}")
+                ctrl_mapping[ctrl_name] = None
+
+    while True:
+        now = time.perf_counter()
+        if now - start_time >= max_time:
+            print_context(f"查找 {ctrl_name} 超时")
+            with shared_data.ctrl_rlock:
+                ctrl_mapping[ctrl_name] = None
+            break
+
+        all_ctrls = ths_window.descendants()
+        all_ctrls = [c for c in all_ctrls if c.is_visible]
+
+        for ctrl in all_ctrls:
+            try:
+                rect = ctrl.rectangle()
+                l, t, r, b = rect.left, rect.top, rect.right, rect.bottom
+                # 四边坐标容错匹配
+                if (is_around_ctrl(cfg[0], l) and is_around_ctrl(cfg[1], t)
+                        and is_around_ctrl(cfg[2], r) and is_around_ctrl(cfg[3], b)):
+                    # 期货代码特殊处理：取内部Edit子输入框
+                    if ctrl_name == "期货代码":
+                        child_edits = ctrl.children(control_type="Edit")
+                        if child_edits:
+                            edit_ctrl = child_edits[0]
+                            with shared_data.ctrl_rlock:
+                                ctrl_mapping[ctrl_name] = edit_ctrl
+                            return edit_ctrl
+                    # 普通控件直接缓存返回
+                    with shared_data.ctrl_rlock:
+                        ctrl_mapping[ctrl_name] = ctrl
+                    return ctrl
+            except Exception:
+                continue
+
+        next_run += 0.5
+        time.sleep(max(0.0, next_run - time.perf_counter()))
+
+    return None
+
+def set_lots():
+    window = shared_data.trade_window
+    lot_ctrl = ctrl_mapping.get("手数")
+    if lot_ctrl is None:
+        print_context(f"⚠️[set_lots] ctrl_mapping 找不到【手数】控件，跳过UI填充，仅内存生效")
+        return
+    fut_ctrl = lot_ctrl
+
+    code_ctrl = ctrl_mapping.get("期货代码")
+    ui_code = ""
+    if code_ctrl is not None:
+        try:
+            ui_code = code_ctrl.window_text().strip()
+        except Exception:
+            ui_code = ""
+    with shared_data.variables_rlock:
+        if ui_code:
+            shared_data.ts_code = ui_code
+    ts_code = shared_data.ts_code
+    print(f"\r[set_lots DEBUG] 界面读到期货代码（控件 - {ts_code}，今日主交易期货合约代码 - {shared_data.ts_code}", flush=True, end="")
+
+    if not ts_code or len(ts_code) < 4:
+        print_context(f"[set_lots DEBUG] 合约代码异常：{ts_code}")
+        return
+
+    pure_code = ts_code[:-4].lower()
+    prefix = ""
+    if pure_code.startswith("ma"):
+        prefix = "ma"
+    else:
+        prefix = pure_code[0]
+
+    min_lots = shared_data.default_lots_dict.get(prefix, 1)
+    input_lot_size = shared_data.lot_size
+    fut_lots = max(input_lot_size, min_lots)
+
+    if fut_lots < 1 or fut_lots > 10:
+        print_context(f"[set_lots DEBUG] 计算后手数 {fut_lots} 超出范围，跳过设置")
+        return
+
+    # 读取UI上现在的手数
+    try:
+        ui_lot_str = fut_ctrl.window_text().strip()
+        ui_lot = int(ui_lot_str)
+    except Exception:
+        print_context(f"[set_lots DEBUG] 读取界面手数失败，准备重新设置")
+        ui_lot = None
+
+    with shared_data.dict_rlock:
+        shared_data.tscode_lots_dict[ts_code] = fut_lots
+        old_cache_val = shared_data.tscode_lots_dict.get(ts_code)
+
+    # print_context(f"[set_lots DEBUG] 前缀:{prefix} 品种最小手数:{min_lots} 人工输入lot_size:{input_lot_size} 最终设置:{fut_lots}")
+
+    # 核心判断：UI手数和目标不一致才输入
+    if ui_lot == fut_lots:
+        # print_context(f"[set_lots DEBUG] UI手数已经是 {fut_lots}，无需操作，跳过输入")
+        return
+
+    print_context(f"[set_lots DEBUG] 准备输入 {fut_lots} 手")
+    simulate_input(ctrl=fut_ctrl, window=window, value=str(fut_lots))
+    fut_ctrl.type_keys("{ENTER}")
+    time.sleep(0.2)
+
+    print_context(f"[set_lots DEBUG] 今日期货交易目标：{ts_code} -> {fut_lots}手！")
+
+
+
+# def lock_contract_and_set_lots():
+#     """
+#     永久常驻while True，flag只控制是否执行合约看护逻辑
+#     flag=False 时休眠，不退出线程；flag=True 全天候校验合约，不一致就修正，保证和 shared_data.ts_code 对齐
+#     每5s一轮，自动对齐 shared_data.ts_code
+#     """
+#     interval = 5
+#     # print_context("合约看护循环【永久常驻｜全天候校验】启动")
+#     while True:
+#         # 仅 flag 关闭才休眠；去掉非交易时段判断，全天候校验
+#         if not shared_data.lock_contract_and_set_lots_flag:
+#             print_context("合约看护：flag关闭，休眠")
+#             time.sleep(interval)
+#             continue
+#
+#         # ========== 开启看护逻辑（全天候执行） ==========
+#         try:
+#             with shared_data.ctrl_rlock:
+#                 fut_edit_ctrl = shared_data.ths_common_control.get("期货代码", None)
+#                 lock_btn_ctrl = shared_data.ths_common_control.get("商品锁", None)
+#                 lots_ctrl = shared_data.ths_common_control.get("手数", None)
+#         except Exception:
+#             print_context("lock_contract_and_set_lots：控件定位失败")
+#             continue
+#
+#         target_ts_code = shared_data.ts_code.strip().lower()
+#         try:
+#             ui_code = fut_edit_ctrl.window_text().strip().lower()
+#             if ui_code != target_ts_code:
+#                 print_context(f"⚠️ 合约不一致，UI:{ui_code} 目标:{target_ts_code}，切换为今日交易品种代码 {target_ts_code}")
+#                 # 解锁：统一不管当前是否enabled，都尝试解锁（兼容UI状态滞后）
+#                 # 先解锁，等待启用
+#                 lock_btn_ctrl.click_input()
+#                 t0 = time.perf_counter()
+#                 unlock_ok = False
+#                 while time.perf_counter() - t0 < 2.0:
+#                     if fut_edit_ctrl.is_enabled():
+#                         unlock_ok = True
+#                         break
+#                     time.sleep(0.15)
+#                 if not unlock_ok:
+#                     print_context("解锁失败，本轮跳过")
+#                     time.sleep(0.2)
+#                     continue
+#
+#                 # 填写合约：优先set_text，失败 fallback 按键输入
+#                 write_success = False
+#                 try:
+#                     fut_edit_ctrl.set_text(target_ts_code)
+#                     time.sleep(0.35)
+#                 except Exception as e:
+#                     print_context("set_text()方法失败，改用模拟方式输入！")
+#                     fut_edit_ctrl.click_input()
+#                     send_keys("^a")
+#                     time.sleep(0.12)
+#                     send_keys("{BACKSPACE}")
+#                     time.sleep(0.12)
+#                     fut_edit_ctrl.type_keys(target_ts_code)
+#                     time.sleep(0.7)
+#
+#                 # 重读校验，增加一次重试读取（应对UIA缓存）
+#                 for _ in range(3):
+#                     new_ui_code = fut_edit_ctrl.window_text().strip().upper()
+#                     if new_ui_code == target_ts_code:
+#                         write_success = True
+#                         break
+#                     time.sleep(0.2)
+#
+#                 if not write_success:
+#                     print_context(f"合约写入校验失败，UI读到:{new_ui_code}")
+#                     time.sleep(interval)
+#                     continue
+#
+#                 # 上锁并确认锁定
+#                 lock_btn_ctrl.click_input()
+#                 t0 = time.perf_counter()
+#                 lock_ok = False
+#                 while time.perf_counter() - t0 < 2.0:
+#                     if not fut_edit_ctrl.is_enabled():
+#                         lock_ok = True
+#                         break
+#                     time.sleep(0.15)
+#                 if lock_ok:
+#                     print_context(f"✅ {target_ts_code} 锁定成功")
+#                 else:
+#                     print_context("⚠️ 上锁校验未通过")
+#
+#             # 合约一致，自动执行手数设置
+#             set_lots()
+#
+#         except Exception as e:
+#             print_context(f"lock_contract_and_set_lots 异常：{repr(e)}")
+#
+#         time.sleep(interval)
+
+
+
+
 if __name__ == '__main__':
-    # auto_login()
-    # check_ths_status()
     local_control()
-    # set_loss_profit()
-    # ths_pre_check_thread()
-    local_special_ctrl()
-    pass
+    local_single_ctrl(ctrl_name="全平")
+
 

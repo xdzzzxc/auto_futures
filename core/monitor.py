@@ -7,14 +7,14 @@ from public import shared_data
 from public.anti_screensaver import kill_blacklist_process
 from public.print_context import print_context
 from sendmsg.pushplus import send_msg
-from public.shared_data import (click_position, is_trade_status, trade_flag,
+from public.shared_data import (click_position_ctrl, is_trade_status, is_trade_period,
                                 get_data_cache_dir, click_control, set_lots,
                                 variables_rlock, trade_window, connect_ths)
 from log.trade_log import setup_trade_loggers
 import os, json
 # 导入计数写入函数
 from core.private import append_close_record
-from core.connect_ths import set_loss_profit
+from tools.connect_ths import set_loss_profit
 import re
 from public.jiaoyisuo import get_future_info
 from tools import lock_mouse_center, unlock_mouse
@@ -93,7 +93,7 @@ def auto_trade(trade_dir=None):
     # 买多 / 卖空
     if trade_dir == "rise":
         try:
-            click_position(controls["买多"][1])
+            click_position_ctrl(controls["买多"].rectangle())
             click_ok = True
         except Exception as e:
             print_context(f"买多坐标点击失败，尝试文本查找方式：{str(e)}")
@@ -101,13 +101,13 @@ def auto_trade(trade_dir=None):
             click_control(text="买多", control_type="Text", click_btn=0)
     else:
         try:
-            click_position(controls["卖空"][1])
+            click_position_ctrl(controls["卖空"].rectangle())
             click_ok = True
         except Exception as e:
             print_context(f"卖空坐标点击失败，尝试文本查找方式：{str(e)}")
         if not click_ok:
             click_control(text="卖空", control_type="Text", click_btn=0)
-    cur_price = float(controls["即时价格"][0].window_text().strip())
+    cur_price = float(controls["即时价格"].window_text().strip())
     print_context(f"[{current_time.strftime('%H:%M:%S')}]程序已发送交易请求，正在等待市场撮合中......")
 
     # ========== 等待成交确认（只检测，不设置云单） ==========
@@ -139,60 +139,63 @@ def auto_trade(trade_dir=None):
 def monitor_profit_loss():
     from core.trade import reset_temp_params_in_yaml
 
-    try:
-        close_ctrl_position = shared_data.ths_common_control['平仓'][1]
-    except Exception as e:
-        print_context(f"monitor_profit_loss 获取平仓控件失败:{str(e)}")
-        return
-
     def _trade(msg, ts_code_arg: str, profit_arg: float,
                strategy_id: str, trade_period: str,
                original_pre_profit=None, original_pre_loss=None,
                ):
         try:
+            # 延迟导入，规避 monitor <-> monitor_multi_position 循环依赖
+            from core.monitor_multi_position import match_close_and_profit, _wait_close_confirmed
+            # 单仓主线：从行绑定结果取唯一持仓行的全平控件；取不到或多行则放弃本次，交路由/兜底处理
+            pos_data = match_close_and_profit()
+            if not pos_data or len(pos_data) != 1:
+                print_context("[monitor _trade] 单仓触发平仓，但持仓行数 != 1，放弃本次平仓，交路由/兜底处理")
+                return
+            row = next(iter(pos_data.values()))
+            close_ctrl = row["close_ctrl"]
+            before_count = len(pos_data)
+
             with shared_data.ctrl_rlock:
                 shared_data.trade_window.maximize()
                 shared_data.trade_window.set_focus()
                 sleep(0.5)
-                result = click_position(close_ctrl_position)
+                close_ctrl.click_input()
+
             lots = shared_data.tscode_lots_dict.get(ts_code_arg, 1)
             fut_info = get_future_info(ts_code_arg, 0)
             per_lot_two_way_fee = fut_info.get('fee', 0) * 2
             total_fee = per_lot_two_way_fee * lots
             net_profit = profit_arg - total_fee
 
-            if result:
-                print_context("_trade: 程序已根据止损止盈设置值完成自动平仓！")
-                with shared_data.variables_rlock:
-                    shared_data.valid_time = datetime.now() + timedelta(minutes=shared_data.valid_trade_interval)
-                    print_context(f"【平仓点击成功，设置冷却】下次交易有效时间起点：{shared_data.valid_time}")
+            # 成交确认内循环：等待本行控件消失（个数减少），最长 20 秒；确认后再设冷却、记录、推送
+            ok = _wait_close_confirmed(before_count)
+            status_text = "✅成交确认成功" if ok else "⚠️20s超时，未识别持仓消失"
+            # 单仓：平仓后本品种已无仓，设置 valid_time 冷却，防止短时间内重复开仓
+            with shared_data.variables_rlock:
+                shared_data.valid_time = datetime.now() + timedelta(minutes=shared_data.valid_trade_interval)
+                print_context(f"【平仓点击成功，设置冷却】下次交易有效时间起点：{shared_data.valid_time}")
 
-                ut = getattr(shared_data, "user_type", 0)
-                append_close_record(user_type=ut, pnl=profit_arg, ts_code=ts_code_arg,
-                                    strategy_id=strategy_id, trade_period=trade_period)
-                stat = get_today_trade_stat()
-                sim_cnt, sim_pnl = stat["sim_user"]
-                real_cnt, real_pnl = stat["real_user"]
-                full_msg = (
-                    f"{msg}\n"
-                    f"本次平仓手数：{lots}手\n"
-                    f"市值盈亏（涨跌差价）：{profit_arg:.2f}元\n"
-                    f"本次双边手续费：{total_fee:.2f}元\n"
-                    f"✅纯利润：{net_profit:.2f}元\n"
-                    f"------------ 今日平仓汇总 ------------\n"
-                    f"【模拟账户】平仓次数：{sim_cnt}，累计毛盈亏：{sim_pnl:.2f}元\n"
-                    f"【实盘账户】平仓次数：{real_cnt}，累计毛盈亏：{real_pnl:.2f}元"
-                )
-                send_msg(f"自动平仓成功 - 品种：{ts_code_arg}\n{full_msg}")
-                # print_context(f"自动平仓 [{datetime.now().strftime('%H:%M:%S')}]")
-                reset_temp_params_in_yaml()
-            else:
-                print_context("_trade: 平仓按钮点击返回False")
-                fail_msg = f"【平仓失败告警】品种：{ts_code_arg}，触发条件：{msg}"
-                send_msg(fail_msg)
+            ut = getattr(shared_data, "user_type", 0)
+            append_close_record(user_type=ut, pnl=profit_arg, ts_code=ts_code_arg,
+                                strategy_id=strategy_id, trade_period=trade_period)
+            stat = get_today_trade_stat()
+            sim_cnt, sim_pnl = stat["sim_user"]
+            real_cnt, real_pnl = stat["real_user"]
+            full_msg = (
+                f"{msg}\n{status_text}\n"
+                f"本次平仓手数：{lots}手\n"
+                f"市值盈亏（涨跌差价）：{profit_arg:.2f}元\n"
+                f"本次双边手续费：{total_fee:.2f}元\n"
+                f"✅纯利润：{net_profit:.2f}元\n"
+                f"------------ 今日平仓汇总 ------------\n"
+                f"【模拟账户】平仓次数：{sim_cnt}，累计毛盈亏：{sim_pnl:.2f}元\n"
+                f"【实盘账户】平仓次数：{real_cnt}，累计毛盈亏：{real_pnl:.2f}元"
+            )
+            send_msg(f"自动平仓成功 - 品种：{ts_code_arg}\n{full_msg}")
+            reset_temp_params_in_yaml(ts_code_arg)
 
         except Exception as e:
-            send_msg(f"平仓异常错误：{str(e)}")
+
             print_context(f"平仓失败：{str(e)}")
             with shared_data.dict_rlock:
                 if original_pre_profit is not None:
@@ -207,7 +210,7 @@ def monitor_profit_loss():
     # 初始定位盈亏控件，失败不崩，下一轮自愈
     try:
         yk_ctrl = get_profit_loss_ctrl()
-        shared_data.ths_common_control['盈亏'][0] = yk_ctrl
+        shared_data.ths_common_control['盈亏'] = yk_ctrl
         print_context(f"✅盈亏控件初始定位成功 - {yk_ctrl.window_text()}")
     except Exception as e:
         print_context(f"⚠️盈亏控件初始定位失败，等待自愈：{str(e)}")
@@ -220,7 +223,7 @@ def monitor_profit_loss():
             sleep(1)
             continue
         try:
-            if not trade_flag():
+            if not is_trade_period():
                 if flag_wait_market_print:
                     print_context(
                         f"[{datetime.now().strftime('%H:%M:%S')}] 请等待期市开市！- 日市：9:00:00 | 夜市：21:00:00")
@@ -250,23 +253,23 @@ def monitor_profit_loss():
             profit = 0.0
             try:
                 with shared_data.ctrl_rlock:
-                    profit_loss_ctrl = shared_data.ths_common_control['盈亏'][0]
+                    profit_loss_ctrl = shared_data.ths_common_control['盈亏']
                     profit_text = profit_loss_ctrl.window_text().strip()
                     parts = profit_text.split()
                     if not parts:
                         raise ValueError("持仓行文本为空")
                     profit = float(parts[-1])
                     if "手多仓" in profit_text:
-                        shared_data.direction = "rise"
+                        trade_direction = "rise"  # 正在交易的品种的类型是买多
                     elif "手空仓" in profit_text:
-                        shared_data.direction = "fall"
+                        trade_direction = "fall"
 
                 _hold_v = getattr(shared_data, "hold_value", None)
                 print(
                     f"\r【监控信息(通用监控程序)[{datetime.now().strftime('%H:%M:%S')}]】 >>> 交易时间：{shared_data.trade_menu_dict.get('trade_time','--')} 品种代码：{ts_code} "
                     f"交易手数：{shared_data.tscode_lots_dict.get(ts_code)}手 策略编号："
                     f"{shared_data.trade_menu_dict.get('rule_id', 'unknow')} "
-                    f"多空：{shared_data.direction} 止盈阈值={pre_profit} 止损阈值={pre_loss} "
+                    f"大盘走势：{shared_data.direction} 交易方向：{trade_direction} 止盈阈值={pre_profit} 止损阈值={pre_loss} "
                     f"云保本单（差值）={_hold_v} 止盈价：{shared_data.trade_menu_dict.get('profit_price','--')} 止损价：{shared_data.trade_menu_dict.get('loss_price','--')} "
                     f"浮动盈亏={profit:.2f}\033[K", flush=True, end="")
 
@@ -287,13 +290,7 @@ def monitor_profit_loss():
                         print_context("已完成自动交易！")
                 except Exception as e:
                     print_context(f"启动特殊监控措施失败：{str(e)}")
-                # try:
-                #     with shared_data.ctrl_rlock:
-                #         new_ctrl = get_profit_loss_ctrl()
-                #         shared_data.ths_common_control['盈亏'][0] = new_ctrl
-                #     print(f"\r✅自愈成功，新控件文本：{new_ctrl.window_text().strip()}\033[K", flush=True, end="")
-                # except Exception as re_err:
-                #     print(f"\r❌自愈失败：{str(re_err)}\033[K", flush=True, end="")
+
                 sleep(1)
                 continue
 
@@ -322,7 +319,7 @@ def monitor_profit_loss():
             sleep(MONITOR_INTERVAL)
         except Exception as e:
             print_context(f"【monitor顶层捕获】监控循环异常：{str(e)}")
-            send_msg(f"盈亏监控线程异常告警：{str(e)}")
+
             sleep(1)
             continue
 

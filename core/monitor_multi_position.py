@@ -1,40 +1,28 @@
 # -*- coding: utf-8 -*-
 """
 多仓（原锁仓）持仓行：全平控件 <-> 同行实时盈亏数值 一一对应定位模块
-
 业务背景（同花顺期货通 WPF 持仓面板）：
 - 持仓每一行是一个 DataRowView，行内包含：方向(多/空)、合约、手数、价格、盈亏数值、“全平”按钮等 TextBlock。
 - “逐笔浮盈”是表头文本，盈亏数值行位于该表头下方，与“全平”处于同一行（top 相同，可能 ±1 像素抖动）。
 - 同一行所有控件 hwnd 相同（外层容器），不能用 hwnd 区分行；行绑定依据：top 坐标对齐 + 共同祖先 DataRowView。
-
-仓型判定（按“全平”控件行数，不再依赖“手多仓/手空仓”文本）：
-- 全平控件 == 1  → 单仓：普通监控 / close_single_position 处理
-- 全平控件 >= 2  → 多仓（锁仓 / 多持仓）：多仓监控线程逐行独立全平处理
-
+仓型判定（按“全平”控件行数）：
+- 全平控件 == 1  → 单仓：close_single_position 处理
+- 全平控件 >= 2  → 多仓：多仓监控线程逐行独立全平处理
 返回约定：
-- 只要扫描到 >=1 个“全平”控件（1 个单仓 / 2 个及以上多仓），逐行绑定：
     {
         1: {"close_ctrl": 全平控件对象, "pnl": 盈亏值, "variety": "中文品种名", "direction": "多/空", "ts_code": "合约代码"},
         2: { ... }
     }
-- “全平”控件数量为 0（或窗口无效 / 扫描异常）：返回 None。
-- 每次扫描结果会同步快照到 shared_data.position_data_dict；无持仓时清空该字典。
-
-性能优化（控件句柄缓存）：
-- 首次 / 行数变化 / 控件失效时，做一次全量 UIA 定位，把每行的 全平、盈亏、品种、方向 控件句柄缓存起来；
-- 后续轮次不再全量遍历 descendants、不再逐控件算 rectangle 匹配，直接复用缓存句柄只读 .window_text() 刷新盈亏；
-- 每 RESCAN_INTERVAL 轮强制做一次全量行数核对，兜底发现中途开仓 / 平仓导致的行数变化；
-- 单行连续 STALE_LIMIT 次读取失效（stale element）后，触发全量重扫。
-
-注意：pywinauto UIA 的 RECT 属性为 .left / .top / .right / .bottom（不是 .T/.L/.R/.B）。
+- 0 个全平控件 / 窗口无效 / 异常：返回 None
+性能优化：控件缓存，行数变化/控件失效时全量重扫
+成交确认：点击全平后轮询控件个数，本行成交（个数减少）后再做记录/推送/冷却；最长等待 20 秒超时兜底
 """
-
 import re
 import threading
 from time import sleep
 from datetime import datetime, timedelta
 import time
-from core.connect_ths import local_control, is_win_valid, is_around
+from tools.connect_ths import local_control, is_win_valid
 from public import shared_data
 from public.print_context import print_context
 from sendmsg.pushplus import send_msg
@@ -43,18 +31,26 @@ from core.trade import reset_temp_params_in_yaml
 from public.jiaoyisuo import get_future_info
 from core.monitor import get_today_trade_stat
 
-
 # 缓存轮询参数
-RESCAN_INTERVAL = 5      # 每 N 轮做一次全量行数核对；中间轮次纯读缓存控件3-4秒比较合适
-STALE_LIMIT = 3          # 单行连续读取失效次数阈值，达到后触发全量重扫3次比较合适
-
-# 有持仓但不在持仓面板时，自动切回“持仓”标签的节流间隔（秒），避免频繁点击打扰人工浏览
+RESCAN_INTERVAL = 5
+STALE_LIMIT = 3
 POS_PANEL_SWITCH_INTERVAL = 5.0
 _last_switch_pos_ts = 0.0
 
-_PNL_RAW_SYMBOLS = {",", "+", "-", ".", " "}
+# 平仓成交确认：点击全平后最长等待秒数；期间轮询“全平”控件个数，减少即视为本行成交
+CLOSE_CONFIRM_TIMEOUT = 20.0
+# 成交确认轮询间隔（秒）
+CLOSE_CONFIRM_INTERVAL = 1.0
 
-# 品种代码 -> 中文映射，按需自行扩充
+_PNL_RAW_SYMBOLS = {",", "+", "-", ".", " "}
+PNL_HEADER_KEYWORDS = ("逐笔浮盈",)
+PRICE_HEADER_KEYWORDS = ("开仓均价", "持仓均价", "均价", "最新价", "现价", "结算价", "昨结算")
+NON_PNL_HEADER_KEYWORDS = ("盈利价差", "盯市浮盈", "价值", "保证金", "资金占比", "浮盈比例",
+                           "总仓", "可用", "今仓", "今可用", "TAS")
+COL_OWNER_TOL = 60
+PRICE_MAGNITUDE = 1000
+PNL_DEVIATION_RATIO = 3.0
+
 CODE_TO_VARIETY = {
     "m": "豆粕",
     "c": "玉米",
@@ -67,18 +63,10 @@ CODE_TO_VARIETY = {
     "ag": "沪银"
 }
 
-
 # ----------------------------------------------------------------------------
 # 控件句柄缓存
 # ----------------------------------------------------------------------------
 class _PosControlCache:
-    """
-    持仓行控件缓存：
-    - rows: {idx: {"close_ctrl", "pnl_ctrl", "variety_ctrl", "dir_ctrl",
-                    "variety", "direction", "ts_code", "top"}}
-    - 仅缓存控件句柄与稳定字段（品种/方向/代码），盈亏每轮从句柄实时读取，不缓存盈亏结果。
-    """
-
     def __init__(self):
         self.lock = threading.RLock()
         self.window = None
@@ -94,12 +82,33 @@ class _PosControlCache:
         self.stale_cnt = {}
         self.round = 0
 
-
 _POS_CACHE = _PosControlCache()
 
 
+def _wait_close_confirmed(before_count: int, timeout: float = CLOSE_CONFIRM_TIMEOUT) -> bool:
+    """
+    点击全平后的成交确认内循环：轮询“全平”控件个数，对比点击前个数。
+    - 个数减少（< before_count）：本行已成交、控件消失，返回 True；
+    - 超时仍未减少：返回 False（上层仍继续后续流程，但打告警，不卡死线程）。
+    本循环内只等待界面成交，不做平仓判断、不记录、不推送。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        sleep(CLOSE_CONFIRM_INTERVAL)
+        try:
+            data = match_close_and_profit()
+            cur_count = len(data) if data else 0
+        except Exception as e:
+            print_context(f"[close_confirm] 轮询持仓行异常：{str(e)}")
+            continue
+        if cur_count < before_count:
+            print_context(f"[close_confirm] 成交确认：全平控件 {before_count} -> {cur_count}，本行已平仓")
+            return True
+    print_context(f"[close_confirm] 等待 {timeout:.0f} 秒未检测到持仓行减少（点击前 {before_count} 行），按超时继续后续流程")
+    return False
+
+
 def _is_pnl_text(txt: str) -> bool:
-    """判断文本是否像一个盈亏数值（含 +30 / -15 / 30.5 / -- 等占位）。"""
     if txt is None:
         return False
     t = txt.strip()
@@ -110,9 +119,7 @@ def _is_pnl_text(txt: str) -> bool:
     cleaned = "".join(ch for ch in t if ch not in _PNL_RAW_SYMBOLS)
     return cleaned.isdigit()
 
-
 def _parse_pnl(txt: str):
-    """盈亏文本 -> float；解析失败返回原始字符串。"""
     if txt is None:
         return None
     t = txt.strip().replace(",", "")
@@ -121,47 +128,102 @@ def _parse_pnl(txt: str):
     except (ValueError, TypeError):
         return txt.strip()
 
+def _looks_like_price(raw_txt, val: float) -> bool:
+    if raw_txt is None or not isinstance(raw_txt, str):
+        return False
+    s = raw_txt.strip()
+    if "+" not in s and "-" not in s:
+        if val >= 1000:
+            return True
+    return False
+
+def _pnl_is_unreliable(pnl, total_pre_profit, total_pre_loss, raw_txt=None) -> bool:
+    if pnl is None:
+        return True
+    try:
+        fv = float(pnl)
+    except (TypeError, ValueError):
+        return True
+    if _looks_like_price(raw_txt, fv):
+        return True
+    ref = max(abs(total_pre_profit or 0), abs(total_pre_loss or 0))
+    if ref > 0 and abs(fv) > ref * PNL_DEVIATION_RATIO:
+        return True
+    return False
+
+def _col_owner(ctrl_left, header_cols):
+    if not header_cols:
+        return None
+    lefts = [h[0] for h in header_cols]
+    owner_idx = 0
+    for i, hl in enumerate(lefts):
+        if hl <= ctrl_left:
+            owner_idx = i
+        else:
+            break
+    if owner_idx > 0:
+        mid_left = (lefts[owner_idx - 1] + lefts[owner_idx]) / 2
+        if ctrl_left < mid_left:
+            owner_idx -= 1
+    if owner_idx < len(lefts) - 1:
+        mid_right = (lefts[owner_idx] + lefts[owner_idx + 1]) / 2
+        if ctrl_left >= mid_right:
+            owner_idx += 1
+    return header_cols[owner_idx][1]
+
+def _col_is_keyword(col_text: str, keywords) -> bool:
+    if not col_text:
+        return False
+    return any(k in col_text for k in keywords)
 
 def _iter_text_controls(window):
-    """递归遍历窗口内所有 Text 控件（descendants 不支持 title 过滤，文本需自行判断）。"""
     try:
         return window.descendants(control_type="Text")
     except Exception as e:
-        print_context(f"[lock_position_profit] 遍历 Text 控件异常：{repr(e)}")
+        print_context(f"[lock_position_profit] 遍历Text控件异常：{repr(e)}")
         return []
 
-
 def _find_row_container(ctrl):
-    """
-    向上查找所属的 DataRowView 行容器（inspect 祖先："System.Data.DataRowView" 列表项目）。
-    找不到返回 None。UIA-to-MSAA bridge 下祖先文本可能不稳定，仅作兜底辅助。
-    """
     try:
         for anc in ctrl.ancestors():
             anc_name = ""
             try:
                 anc_name = anc.window_text() or ""
             except Exception:
-                anc_name = ""
+                pass
             if "DataRowView" in anc_name:
                 return anc
     except Exception:
         pass
     return None
 
-
-def _match_profit_in_row(close_ctrl, close_rect, text_ctrls, header_left):
-    """
-    在“全平”所在行内匹配盈亏数值控件。
-    匹配优先级：
-    1. 同一行（top 与全平 top 误差 <=1）；
-    2. 文本为可解析盈亏数值，排除“全平”“多”“空”等方向/按钮文本；
-    3. 水平方向优先对齐“逐笔浮盈”表头列（left 与 header_left 距离最近）；
-       表头未定位到时，取该行最靠右的数值控件兜底。
-    返回 (profit_ctrl, profit_text)；未匹配到返回 (None, None)。
-    """
+def _match_profit_in_row(close_ctrl, close_rect, text_ctrls, pnl_header_left, header_cols):
     target_top = close_rect.top
     candidates = []
+
+    def _consider(c, r, txt):
+        if abs(r.top - target_top) > 1:
+            return
+        if txt in ("全平", "多", "空", "买多", "卖空"):
+            return
+        if "%" in txt:
+            return
+        if not _is_pnl_text(txt):
+            return
+        owner = _col_owner(r.left, header_cols) if header_cols else None
+        if _col_is_keyword(owner, PRICE_HEADER_KEYWORDS):
+            return
+        if pnl_header_left is not None:
+            if _col_is_keyword(owner, NON_PNL_HEADER_KEYWORDS):
+                return
+            col_dist = abs(r.left - pnl_header_left)
+            if col_dist > COL_OWNER_TOL * 2:
+                return
+            hit_pnl_col = 0 if _col_is_keyword(owner, PNL_HEADER_KEYWORDS) else 1
+            signed = 0 if (txt.startswith("+") or txt.startswith("-")) else 1
+            candidates.append((hit_pnl_col, col_dist, signed, -r.right, c, txt, owner))
+        else:
+            candidates.append((0, -r.right, 0, 0, c, txt, owner))
 
     for c in text_ctrls:
         try:
@@ -170,51 +232,29 @@ def _match_profit_in_row(close_ctrl, close_rect, text_ctrls, header_left):
             r = c.rectangle()
         except Exception:
             continue
-
-        # 同行判定：top 容差 1 像素
-        if abs(r.top - target_top) > 1:
-            continue
-
         txt = (c.window_text() or "").strip()
-        if txt in ("全平", "多", "空", "买多", "卖空"):
-            continue
-        if not _is_pnl_text(txt):
-            continue
-
-        # 与表头列的水平距离；表头缺失时用 right 越大越靠右兜底
-        col_dist = abs(r.left - header_left) if header_left is not None else -r.right
-        candidates.append((col_dist, r.right, c, txt))
+        _consider(c, r, txt)
 
     if not candidates:
-        # 兜底：通过共同祖先 DataRowView 在该行容器内再找一次数值控件
         row_container = _find_row_container(close_ctrl)
         if row_container is not None:
             try:
                 for c in row_container.descendants(control_type="Text"):
-                    txt = (c.window_text() or "").strip()
-                    if txt in ("全平", "多", "空", "买多", "卖空"):
-                        continue
-                    if _is_pnl_text(txt):
+                    try:
                         r = c.rectangle()
-                        col_dist = abs(r.left - header_left) if header_left is not None else -r.right
-                        candidates.append((col_dist, r.right, c, txt))
+                    except Exception:
+                        continue
+                    txt = (c.window_text() or "").strip()
+                    _consider(c, r, txt)
             except Exception:
                 pass
-
     if not candidates:
         return None, None
-    candidates.sort(key=lambda x: (x[0], -x[1]))
-    _, _, profit_ctrl, profit_text = candidates[0]
+    candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    _, _, _, _, profit_ctrl, profit_text, owner = candidates[0]
     return profit_ctrl, profit_text
 
-
 def _match_text_in_row(close_ctrl, close_rect, text_ctrls, header_left):
-    """
-    【通用同行文本匹配】专门给品种、多空使用，不做数值过滤！
-    同行判定：top 容差 <=1；优先按表头left就近匹配
-    header_left=None 直接返回 None，禁止乱抓
-    返回 (ctrl, text)
-    """
     if header_left is None:
         return None, None
     target_top = close_rect.top
@@ -234,7 +274,6 @@ def _match_text_in_row(close_ctrl, close_rect, text_ctrls, header_left):
         dist = abs(r.left - header_left)
         candidates.append((dist, c, txt))
     if not candidates:
-        # 容器兜底
         row_container = _find_row_container(close_ctrl)
         if row_container is not None:
             try:
@@ -253,9 +292,7 @@ def _match_text_in_row(close_ctrl, close_rect, text_ctrls, header_left):
     _, ctrl, txt = candidates[0]
     return ctrl, txt
 
-
 def _collect_row_all_text(close_ctrl, close_rect, text_ctrls):
-    """收集该行全部文本，用于兜底正则解析（适配 玉米2701  1手多仓 -60 这种合并文本）"""
     target_top = close_rect.top
     buf = []
     for c in text_ctrls:
@@ -270,9 +307,7 @@ def _collect_row_all_text(close_ctrl, close_rect, text_ctrls):
             buf.append(t)
     return " ".join(buf)
 
-
 def _normalize_direction(raw_txt: str):
-    """归一化为 多 / 空，识别：买、多仓、卖、空仓"""
     if not raw_txt:
         return None
     s = raw_txt.lower()
@@ -282,28 +317,20 @@ def _normalize_direction(raw_txt: str):
         return "空"
     return None
 
-
-# 界面按钮 / 状态词，不属于品种名，兜底解析时需排除
 _UI_WORDS = {"全平", "反手", "止", "盈", "亏", "多", "空", "买", "卖",
              "多仓", "空仓", "手", "仓", "普通交易", "投机", "交易", "平仓"}
 
-
 def _parse_variety_from_text(raw: str):
-    """从整行文本提取中文品种名；取不到则用代码映射"""
     if not raw:
         return None
-    # 优先提取中文
     chinese_list = re.findall(r"[\u4e00-\u9fa5]+", raw)
     variety_set = set(CODE_TO_VARIETY.values())
-    # 1) 优先命中品种字典里的标准中文名（如 玉米 / 豆粕）
     for item in chinese_list:
         if item in variety_set:
             return item
-    # 2) 其次取第一个非界面词的中文片段
     for item in chinese_list:
         if item not in _UI_WORDS:
             return item
-    # 提取合约前缀，匹配品种字典
     m = re.search(r"^([a-zA-Z]+)\d+", raw.replace(" ", ""))
     if m:
         code = m.group(1).lower()
@@ -311,9 +338,7 @@ def _parse_variety_from_text(raw: str):
             return CODE_TO_VARIETY[code]
     return None
 
-
 def _parse_ts_code_from_text(raw: str):
-    """从整行文本提取完整合约代码（如 m2701 / c2701）；取不到返回 None。"""
     if not raw:
         return None
     m = re.search(r"([a-zA-Z]+\d{3,4})", raw.replace(" ", ""))
@@ -321,44 +346,40 @@ def _parse_ts_code_from_text(raw: str):
         return m.group(1).lower()
     return None
 
-
 # ----------------------------------------------------------------------------
-# 全量定位（仅在首次 / 行数变化 / 控件失效时调用）
+# 全量定位
 # ----------------------------------------------------------------------------
 def _full_scan(window):
-    """
-    全量遍历 UIA 定位全部持仓行，绑定同行 盈亏 / 品种 / 多空 / 合约代码，并缓存控件句柄。
-    :return: (result, rows_cache)；无持仓 / 窗口无效 / 异常时返回 (None, None)
-    """
     global _last_switch_pos_ts
     try:
         text_ctrls = _iter_text_controls(window)
         if not text_ctrls:
-            print_context("[lock_position_profit] 未扫描到任何 Text 控件，返回 None")
+            print_context("[lock_position_profit] 未扫描到任何Text控件，返回 None")
             return None, None
-
-        # 表头别名池，自动匹配，不用反复改
         header_alias = {
             "pnl": ["逐笔浮盈"],
             "variety": ["品种", "合约名称", "名称"],
             "direction": ["多空", "买卖", "方向"]
         }
         header_map = {"pnl": None, "variety": None, "direction": None}
-
+        header_cols = []
+        _header_keywords = (PNL_HEADER_KEYWORDS + PRICE_HEADER_KEYWORDS + NON_PNL_HEADER_KEYWORDS
+                             + ("品种", "合约名称", "名称", "多空", "买卖", "方向"))
         for c in text_ctrls:
             try:
                 txt = (c.window_text() or "").strip()
                 rect = c.rectangle()
-                if txt in header_alias["pnl"]:
+                if _col_is_keyword(txt, PNL_HEADER_KEYWORDS):
                     header_map["pnl"] = rect.left
                 elif txt in header_alias["variety"]:
                     header_map["variety"] = rect.left
                 elif txt in header_alias["direction"]:
                     header_map["direction"] = rect.left
+                if _col_is_keyword(txt, _header_keywords):
+                    header_cols.append((rect.left, txt))
             except Exception:
                 continue
-
-        # 收集所有“全平”控件，按 top 从小到大排序（上面一行 = 1，下面一行 = 2）
+        header_cols.sort(key=lambda x: x[0])
         close_list = []
         for c in text_ctrls:
             try:
@@ -370,11 +391,7 @@ def _full_scan(window):
             except Exception:
                 continue
         close_list.sort(key=lambda x: x[0])
-
-        # 数量校验：0 个判定无持仓，清空持仓快照并返回 None
         if len(close_list) == 0:
-            # ===== 区分“真无持仓”与“人为切到了其他面板” =====
-            # 金额解析：仅保留数字 / 小数点 / 负号，兼容千分位与占位文本
             def _parse_money(ctrl):
                 if ctrl is None:
                     return None
@@ -384,25 +401,21 @@ def _full_scan(window):
                     return float(digits) if digits else None
                 except Exception:
                     return None
-
             equity_ctrl = avail_ctrl = pos_tab_ctrl = None
             with shared_data.dict_rlock:
                 ctrls = getattr(shared_data, "ths_common_control", {}) or {}
                 if ctrls.get("权益"):
-                    equity_ctrl = ctrls["权益"][0]
+                    equity_ctrl = ctrls["权益"]
                 if ctrls.get("可用资金"):
-                    avail_ctrl = ctrls["可用资金"][0]
+                    avail_ctrl = ctrls["可用资金"]
                 if ctrls.get("持仓"):
-                    pos_tab_ctrl = ctrls["持仓"][0]
-
+                    pos_tab_ctrl = ctrls["持仓"]
             equity_val = _parse_money(equity_ctrl)
             avail_val = _parse_money(avail_ctrl)
-            # 两者都读到且差额 <=1 元 → 真无持仓；否则视为有持仓但当前不在持仓面板
             has_position = not (
                 equity_val is not None and avail_val is not None
                 and abs(equity_val - avail_val) <= 1.0
             )
-
             if has_position and pos_tab_ctrl is not None:
                 now_ts = time.time()
                 if now_ts - _last_switch_pos_ts >= POS_PANEL_SWITCH_INTERVAL:
@@ -414,48 +427,34 @@ def _full_scan(window):
                             _last_switch_pos_ts = now_ts
                         except Exception as e:
                             print_context(f"[lock_position_profit] 点击持仓标签失败：{str(e)}")
-            # ===== 新增结束 =====
-
             with shared_data.dict_rlock:
                 shared_data.position_data_dict.clear()
-            print("\r[lock_position_profit] 未定位到“全平”控件，返回 None，请切回到持仓面板！", flush=True, end="")
+            # print("\r[lock_position_profit] 未定位到“全平”控件，返回 None，请切回到持仓面板！", flush=True, end="")
             return None, None
-
         result = {}
         rows_cache = {}
-
         for idx, (_, close_ctrl, close_rect) in enumerate(close_list, start=1):
-            # 逐笔浮盈（沿用原有盈亏匹配函数）
-            if header_map["pnl"] is not None:
-                profit_ctrl, profit_text = _match_profit_in_row(
-                    close_ctrl, close_rect, text_ctrls, header_map["pnl"]
-                )
-            else:
-                profit_ctrl, profit_text = None, None
+            profit_ctrl, profit_text = _match_profit_in_row(
+                close_ctrl, close_rect, text_ctrls, header_map["pnl"], header_cols
+            )
             pnl_value = _parse_pnl(profit_text) if profit_text is not None else None
-
-            # 品种：优先列匹配，失败走整行兜底解析
+            if _looks_like_price(profit_text, pnl_value):
+                print_context(f"[lock_position_profit] 第 {idx} 行盈亏读数疑似价位列：{profit_text}，交监控层按阈值兜底判断")
             variety_ctrl, variety_text = _match_text_in_row(
                 close_ctrl, close_rect, text_ctrls, header_map["variety"]
             )
             row_all_text = _collect_row_all_text(close_ctrl, close_rect, text_ctrls)
-            # 列匹配抓到的若是合约代码（如 c2701 / m2701），说明该列是合约代码列，丢弃后走整行文本兜底取中文品种名
             if variety_text and re.match(r"^[a-zA-Z]+\d{3,4}$", variety_text.strip()):
                 variety_text = None
             if not variety_text:
                 variety_text = _parse_variety_from_text(row_all_text)
-
-            # 多空：优先列匹配，失败走整行兜底解析
             dir_ctrl, dir_raw = _match_text_in_row(
                 close_ctrl, close_rect, text_ctrls, header_map["direction"]
             )
             direction_text = _normalize_direction(dir_raw)
             if not direction_text:
                 direction_text = _normalize_direction(row_all_text)
-
-            # 合约代码：优先整行文本提取，取不到兜底全局当前代码
             ts_code_text = _parse_ts_code_from_text(row_all_text) or shared_data.ts_code or ""
-
             row_data = {
                 "close_ctrl": close_ctrl,
                 "pnl": pnl_value,
@@ -464,7 +463,6 @@ def _full_scan(window):
                 "ts_code": ts_code_text
             }
             result[idx] = row_data
-
             rows_cache[idx] = {
                 "close_ctrl": close_ctrl,
                 "pnl_ctrl": profit_ctrl,
@@ -475,40 +473,30 @@ def _full_scan(window):
                 "ts_code": ts_code_text,
                 "top": close_rect.top,
             }
-
         return result, rows_cache
-
     except Exception as e:
         print_context(f"[lock_position_profit] 定位全平/盈亏异常：{repr(e)}")
         return None, None
 
-
 # ----------------------------------------------------------------------------
-# 增量刷新：复用缓存控件句柄，只读文本，不再全量遍历
+# 增量刷新缓存
 # ----------------------------------------------------------------------------
 def _refresh_from_cache(cache: _PosControlCache):
-    """
-    基于缓存控件句柄读取最新盈亏文本。
-    :return: 对外结构 result；若整行失效 / 行数对不上则返回 None，交由全量重扫。
-    """
     with cache.lock:
         rows_snapshot = {k: dict(v) for k, v in cache.rows.items()}
         cached_count = cache.row_count
         stale_cnt = dict(cache.stale_cnt)
-
     result = {}
     alive = 0
-
     for idx, item in rows_snapshot.items():
         try:
-            # 盈亏：实时读盈亏控件文本
             pnl_ctrl = item.get("pnl_ctrl")
             pnl_value = None
             if pnl_ctrl is not None:
                 pnl_text = (pnl_ctrl.window_text() or "").strip()
                 pnl_value = _parse_pnl(pnl_text)
-
-            # 品种：优先复用缓存中文品种名；若品种句柄可读且不是代码列，则刷新
+                if _looks_like_price(pnl_text, pnl_value):
+                    print_context(f"[lock_position_profit] 第 {idx} 行缓存盈亏控件疑似价位列：{pnl_text}，交监控层按阈值兜底判断")
             variety = item.get("variety")
             variety_ctrl = item.get("variety_ctrl")
             if variety_ctrl is not None:
@@ -518,8 +506,6 @@ def _refresh_from_cache(cache: _PosControlCache):
                         variety = vt
                 except Exception:
                     pass
-
-            # 多空：优先读方向句柄，失败沿用缓存方向
             direction = item.get("direction")
             dir_ctrl = item.get("dir_ctrl")
             if dir_ctrl is not None:
@@ -529,9 +515,7 @@ def _refresh_from_cache(cache: _PosControlCache):
                         direction = dt
                 except Exception:
                     pass
-
             ts_code = item.get("ts_code") or ""
-
             result[idx] = {
                 "close_ctrl": item["close_ctrl"],
                 "pnl": pnl_value,
@@ -549,18 +533,13 @@ def _refresh_from_cache(cache: _PosControlCache):
                     cache.stale_cnt = stale_cnt
                 return None
             continue
-
-    # 一行都没读到，或存活行数与缓存不一致（中途平仓 / 新开），交全量核对
     if alive == 0 or alive != cached_count:
         return None
-
     with cache.lock:
         cache.stale_cnt = stale_cnt
     return result
 
-
 def _snapshot_position_data(result: dict) -> None:
-    """把本轮持仓结果快照到全局 position_data_dict（加锁，供其他线程读取）。"""
     snapshot = {
         k: {
             "close_ctrl": v["close_ctrl"],
@@ -575,28 +554,10 @@ def _snapshot_position_data(result: dict) -> None:
         shared_data.position_data_dict.clear()
         shared_data.position_data_dict.update(snapshot)
 
-
 # ----------------------------------------------------------------------------
-# 对外主入口（函数名 / 签名 / 返回结构保持不变）
+# 对外主入口
 # ----------------------------------------------------------------------------
 def match_close_and_profit(window=None):
-    """
-    主入口：扫描全部“全平”持仓行（1 个单仓 / 2 个及以上多仓），逐一绑定同行：盈亏、品种(中文)、多空、合约代码。
-
-    控件缓存策略：
-    - 缓存命中且行数未变：复用缓存句柄只读文本，不再全量 UIA 遍历；
-    - 首次 / 每 RESCAN_INTERVAL 轮核对 / 行数变化 / 控件连续失效：全量重新定位并刷新缓存。
-
-    :param window: 可选，传入交易主窗口；为空则取 shared_data.trade_window
-    :return:
-        {
-            1: {"close_ctrl": 全平控件对象, "pnl": 盈亏值, "variety": "玉米 / 豆粕 中文品种名",
-                "direction": "多 / 空", "ts_code": "合约代码"},
-            2: { ... }
-        }
-        全平数量为 0 / 窗口无效 / 扫描异常时返回 None。
-    """
-    # 1. 取窗口（加锁，避免与其他线程并发读写 trade_window）
     if window is None:
         if shared_data is not None and hasattr(shared_data, "trade_window"):
             try:
@@ -606,28 +567,21 @@ def match_close_and_profit(window=None):
                 window = shared_data.trade_window
         else:
             window = None
-
     if window is None or not is_win_valid(window):
         print_context("[lock_position_profit] 交易主窗口无效，无法定位全平/盈亏控件，返回 None")
         return None
-
     cache = _POS_CACHE
     with cache.lock:
-        # 窗口对象切换（重连 / 换窗）：清空旧缓存
         if cache.window is not None and cache.window is not window:
             cache.reset()
         cache.window = window
         cache.round += 1
         need_rescan = (cache.row_count == 0) or (cache.round % RESCAN_INTERVAL == 0)
-
-    # 2. 缓存命中：增量读文本
     if not need_rescan:
         result = _refresh_from_cache(cache)
         if result is not None:
             _snapshot_position_data(result)
             return result
-
-    # 3. 全量定位并刷新缓存
     result, rows_cache = _full_scan(window)
     with cache.lock:
         if result is None:
@@ -636,42 +590,25 @@ def match_close_and_profit(window=None):
             cache.rows = rows_cache
             cache.row_count = len(rows_cache)
             cache.stale_cnt = {k: 0 for k in rows_cache}
-
     if result is not None:
         _snapshot_position_data(result)
     return result
 
-
 def is_lock_position():
-    """
-    持仓结构轮询线程函数
-    仓型判定依据：持仓面板上“全平”控件的行数（同一行 hwnd 相同，按 top 对齐绑定），
-    不再读取“手多仓 / 手空仓”文本：
-    - 全平控件 == 1  → 单仓：开启普通监控线程（monitor_thread_flag=True），关闭多仓监控
-    - 全平控件 >= 2  → 多仓（锁仓 / 多持仓）：开启多仓监控线程（monitor_multi_position_thread_flag=True），关闭普通监控
-    - 0 个 / 窗口无效 / 扫描异常（match_close_and_profit 返回 None）：保持当前两个 flag 不变，等待下一轮自愈
-    循环间隔 1s；flag 名称沿用历史命名（lock_position 即多仓监控），其他线程仍按原名读取。
-    """
     from public import shared_data
     print_context("[is_lock_position] 持仓结构轮询线程已启动（单仓 / 多仓判定）")
-    last_state = None  # None / "single" / "multi"
-
+    last_state = None
     while True:
         try:
             win_data = match_close_and_profit()
-
-            # 扫描不到持仓（无持仓 / 窗口无效 / 控件遍历异常）：不翻动监控 flag，避免短暂丢控件导致监控线程被误切
             if not win_data:
                 if last_state is not None:
                     print_context("[is_lock_position] 本轮未扫描到持仓行，保持当前监控状态，等待下一轮自愈")
                     last_state = None
                 sleep(1)
                 continue
-
             row_count = len(win_data)
-
             if row_count >= 2:
-                # 多仓（锁仓 / 多持仓）：逐行独立全平，交多仓监控线程处理
                 with shared_data.ctrl_rlock:
                     shared_data.monitor_thread_flag = False
                     shared_data.monitor_multi_position_thread_flag = True
@@ -679,34 +616,21 @@ def is_lock_position():
                     print_context(f"[is_lock_position] 检测到 {row_count} 个持仓行（多仓/锁仓），切换至多仓监控线程")
                     last_state = "multi"
             else:
-                # 单仓：交普通监控 / close_single_position 处理
                 with shared_data.ctrl_rlock:
                     shared_data.monitor_thread_flag = True
                     shared_data.monitor_multi_position_thread_flag = False
                 if last_state != "single":
                     print_context(f"[is_lock_position] 检测到 1 个持仓行（单仓），切换至普通监控线程")
                     last_state = "single"
-
         except Exception as e:
             print_context(f"[is_lock_position] 轮询异常：{repr(e)}")
         sleep(1)
 
-
 def monitor_multi_position_profit_loss():
-    """
-    多仓（锁仓 / 多持仓）状态的监控操作
-    常驻线程，flag=False时空转；flag=True读取全部持仓行，本行独立全平控件平仓
-    本轮完整扫描所有持仓行，收集命中候选，满足条件全部平仓
-    多仓平仓不设置冷却、不重置YAML临时参数
-    """
     print_flag = True
-    # 改为字典：key=idx，value=加入时间戳，增加TTL超时兜底
-    pending_close = dict()
-    PROTECT_TTL = 3.0  # 点击保护超时秒数，同花顺界面刷新慢可以调到3~5
     print_context("LockMonitorThread 多仓盈亏监控线程已启动")
     while True:
         try:
-            # 非多仓状态：空转
             if not shared_data.monitor_multi_position_thread_flag:
                 if print_flag:
                     print_context(f"现在是单仓/无持仓状态 - 【{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}】")
@@ -714,55 +638,48 @@ def monitor_multi_position_profit_loss():
                 sleep(1)
                 continue
             print_flag = True
-
-            # 开市校验
-            if not shared_data.trade_flag():
-                print(f"\r多仓监控：未开市，等待开市 [{datetime.now().strftime('%H:%M:%S')}]", flush=True, end="")
+            if not shared_data.is_trade_period():
+                print(f"\r【多仓监控】：未开市，等待开市 >>> "
+                      f"拟交易品种：{shared_data.ts_code} 今日走势：{shared_data.direction} 止盈：{shared_data.pre_profit}"
+                      f"止损：{shared_data.pre_loss}    [{datetime.now().strftime('%H:%M:%S')}]", flush=True, end="")
                 sleep(1)
                 continue
-
-            # 读取止盈止损阈值
             with shared_data.variables_rlock:
                 pre_profit = shared_data.pre_profit
                 pre_loss = shared_data.pre_loss
-
             ths_win_data = match_close_and_profit()
             if ths_win_data is None:
                 sleep(1)
                 continue
-
-            # ========== 新增：每轮开头清理超时保护标记 ==========
-            now_ts = time.time()
-            pending_close = {
-                idx: add_ts
-                for idx, add_ts in pending_close.items()
-                if now_ts - add_ts < PROTECT_TTL
-            }
-
-            # 多仓交易状态信息显示
             status_parts = []
             for idx, row in ths_win_data.items():
-                pnl = float(row["pnl"])
+                pnl_raw = row["pnl"]
+                pnl = None
+                if pnl_raw is not None:
+                    try:
+                        pnl = float(pnl_raw)
+                    except (ValueError, TypeError):
+                        pnl = None
                 variety = row["variety"]
-                direction = row["direction"]
-                status_parts.append(f"{variety}-{direction} [{pnl:.2f}]")
+                direction = row.get("direction")
+                dir_txt = direction if direction is not None else "?"
+                pnl_txt = f"{pnl:.2f}" if pnl is not None else "--"
+                status_parts.append(f"{variety}-{dir_txt} [{pnl_txt}]")
             status_str = " | ".join(status_parts)
-            print(f"\r【多仓监控】 {datetime.now().strftime('%H:%M:%S')} | {status_str} | 止盈={shared_data.pre_profit} 止损={shared_data.pre_loss}", flush=True, end="")
+            print(f"\r[{datetime.now().strftime('%H:%M:%S')}] 今日主货：{shared_data.ts_code} 走势：{shared_data.direction} "
+                  f"【目前多仓监控信息】 | {status_str} | 止盈={shared_data.pre_profit} 止损={shared_data.pre_loss}", flush=True, end="")
 
-            # 第一步：完整遍历全部行，收集命中候选，不提前break
-            candidate_list = []
+            # 逐行判断：命中即平，平完一行直接结束本轮；下一轮重新扫描最新持仓，不攒候选列表、不批量平仓
             for idx, row in ths_win_data.items():
                 try:
                     pnl_raw = row["pnl"]
-                    if pnl_raw is None:
-                        print_context(f"多仓行{idx} 盈亏读取为None，跳过本轮判断")
-                        continue
-                    pnl = float(pnl_raw)
                     close_ctrl = row["close_ctrl"]
                     variety = row["variety"]
-                    direction = row["direction"]
+                    direction = row.get("direction")
                     ts_code = row.get("ts_code") or ""
-                    # 手数：优先完整合约代码，其次合约前缀，再次品种名，最后默认 1 手
+                    if direction is None or (isinstance(direction, str) and direction.strip() == ""):
+                        print_context(f"【多仓行{idx}】方向读取异常(direction={direction})，界面控件抖动，跳过本轮判断")
+                        continue
                     lots = shared_data.tscode_lots_dict.get(ts_code)
                     if lots is None and ts_code:
                         lots = shared_data.tscode_lots_dict.get(ts_code[:-4])
@@ -773,56 +690,45 @@ def monitor_multi_position_profit_loss():
                     trade_period = shared_data.trade_menu_dict.get("trade_period", "")
                     total_pre_profit = pre_profit * lots
                     total_pre_loss = pre_loss * lots
-
+                    pnl = None
+                    if pnl_raw is not None:
+                        try:
+                            pnl = float(pnl_raw)
+                        except (ValueError, TypeError):
+                            pnl = None
                     close_reason = ""
                     hit = False
-                    # 止盈触发
-                    if pre_profit > 0 and pnl >= total_pre_profit - 0.02:
+                    if _pnl_is_unreliable(pnl, total_pre_profit, total_pre_loss, raw_txt=pnl_raw):
+                        print_context(f"【多仓行{idx}-{direction}】盈亏读数不可信：{pnl_raw}，"
+                                      f"止盈总额{total_pre_profit:.2f} / 止损总额{total_pre_loss:.2f}，按配置阈值兜底平仓")
+                        if pre_profit > 0:
+                            pnl = total_pre_profit
+                            close_reason = (f"【多仓行{idx}-{direction}】读数异常兜底止盈平仓，单手目标{pre_profit:.2f}，"
+                                            f"{lots}手合计目标{total_pre_profit:.2f}\n（盈亏读数不可信，按配置止盈值兜底）")
+                            hit = True
+                        elif pre_loss < 0:
+                            pnl = total_pre_loss
+                            close_reason = (f"【多仓行{idx}-{direction}】读数异常兜底止损平仓，单手目标{pre_loss:.2f}，"
+                                            f"{lots}手合计目标{total_pre_loss:.2f}\n（盈亏读数不可信，按配置止损值兜底）")
+                            hit = True
+                        else:
+                            print_context(f"【多仓行{idx}】读数不可信且未配置止盈/止损阈值，无法兜底，本轮跳过")
+                    elif pre_profit > 0 and pnl >= total_pre_profit - 0.02:
                         close_reason = f"【多仓行{idx}-{direction}】止盈平仓，单手目标{pre_profit:.2f}，{lots}手合计目标{total_pre_profit:.2f}\n当前浮动盈利：{pnl:.2f}元"
                         hit = True
-                    # 止损触发
                     elif pre_loss < 0 and pnl <= total_pre_loss + 0.02:
                         close_reason = f"【多仓行{idx}-{direction}】止损平仓，单手目标{pre_loss:.2f}，{lots}手合计目标{total_pre_loss:.2f}\n当前浮动亏损：{pnl:.2f}元"
                         hit = True
 
-                    if hit:
-                        candidate_list.append({
-                            "idx": idx,
-                            "row": row,
-                            "close_reason": close_reason,
-                            "pnl": pnl,
-                            "variety": variety,
-                            "ts_code": ts_code,
-                            "direction": direction,
-                            "lots": lots,
-                            "strategy_id": strategy_id,
-                            "trade_period": trade_period
-                        })
-                except Exception as row_err:
-                    print_context(f"多仓单行读取异常，跳过该行：{str(row_err)}")
-                    continue
-
-            # 第二步：遍历本轮所有命中候选，多仓满足条件全部平仓
-            if candidate_list:
-                for hit_item in candidate_list:
-                    row = hit_item["row"]
-                    close_ctrl = row["close_ctrl"]
-                    variety = hit_item["variety"]
-                    ts_code = hit_item.get("ts_code") or ""
-                    direction = hit_item["direction"]
-                    pnl = hit_item["pnl"]
-                    close_reason = hit_item["close_reason"]
-                    lots = hit_item["lots"]
-                    strategy_id = hit_item["strategy_id"]
-                    trade_period = hit_item["trade_period"]
-                    idx = hit_item["idx"]
-
-                    # ✅ 保护key改为行idx
-                    if idx in pending_close:
-                        print_context(f"【多仓】{variety} {direction} 行{idx} 已触发平仓，等待界面刷新，跳过本轮")
+                    if not hit:
                         continue
 
-                    # UI操作加锁：对齐单仓，最大化+前置窗口+聚焦
+                    # 命中本行：点击前快照当前全平控件个数，供成交确认对比（本行成交后个数应减少 1）
+                    try:
+                        before_data = match_close_and_profit()
+                        before_count = len(before_data) if before_data else 0
+                    except Exception:
+                        before_count = 0
                     with shared_data.ctrl_rlock:
                         trade_win = getattr(shared_data, "trade_window", None)
                         if trade_win is not None:
@@ -837,11 +743,10 @@ def monitor_multi_position_profit_loss():
                         except Exception:
                             pass
                         close_ctrl.click_input()
-                    # 记录点击保护时间戳
-                    pending_close[idx] = time.time()
                     print_context(f"多仓监控触发平仓：{close_reason}")
+                    # ========== 成交确认内循环：等待本行控件消失（个数减少），最长 20 秒；期间不记录、不推送 ==========
+                    ok = _wait_close_confirmed(before_count)
 
-                    # 手续费、统计、推送
                     fut_info = get_future_info(ts_code or variety, 0)
                     per_lot_two_way_fee = fut_info.get('fee', 0) * 2 if fut_info else 0
                     total_fee = per_lot_two_way_fee * lots
@@ -849,54 +754,43 @@ def monitor_multi_position_profit_loss():
                     ut = getattr(shared_data, "user_type", 0)
                     append_close_record(user_type=ut, pnl=pnl, ts_code=ts_code or variety, strategy_id=strategy_id,
                                         trade_period=trade_period)
+                    # 多仓：只重置临时 YAML 参数，不设置 valid_time 冷却；剩余持仓满足条件仍可继续平仓
+                    reset_temp_params_in_yaml(ts_code or variety)
                     stat = get_today_trade_stat()
                     sim_cnt, sim_pnl = stat["sim_user"]
                     real_cnt, real_pnl = stat["real_user"]
+                    status_text = "✅成交确认成功" if ok else "⚠️20s超时，未识别持仓消失"
                     full_msg = (
-                        f"{close_reason}\n"
+                        f"{close_reason}\n{status_text}\n"
                         f"本次平仓手数：{lots}手\n"
                         f"市值盈亏（涨跌差价）：{pnl:.2f}元\n"
                         f"本次双边手续费：{total_fee:.2f}元\n"
                         f"✅纯利润：{net_profit:.2f}元\n"
                         f"------------ 今日平仓汇总 ------------\n"
-                        f"【模拟账户】平仓次数：{sim_cnt}，累计毛盈亏：{sim_pnl:.2f}元\n"
+                        f"【模拟账户】平仓次数：{sim_cnt}，累计毛盈亏：{sim_pnl:.2f}\n"
                         f"【实盘账户】平仓次数：{real_cnt}，累计毛盈亏：{real_pnl:.2f}元"
                     )
                     send_msg(f"【多仓监控】自动平仓成功 - 品种：{variety or ts_code}\n{full_msg}")
-                    # 多个品种连续点击，增加间隔，给同花顺界面响应时间，避免连续点击失效
-                    sleep(0.6)
-
+                    # 平完这一行，本轮收工，跳出行循环；剩余持仓交下一轮轮询重新扫描判断
+                    break
+                except Exception as row_err:
+                    print_context(f"多仓单行读取异常，跳过该行：{str(row_err)}")
+                    continue
             sleep(1)
         except Exception as top_err:
             err_msg = f"【多仓监控顶层异常】{str(top_err)}"
             print_context(err_msg)
-            send_msg(err_msg)
             sleep(1)
             continue
 
-
-
 def close_single_position(window=None) -> bool:
-    """
-    单仓平仓函数（仅 1 条持仓的场景）：
-    - 调用 match_close_and_profit 扫描持仓行；
-    - 仅当持仓记录恰好 1 条时，按 shared_data.pre_profit / pre_loss 判断止盈止损；
-    - 命中则点击该行“全平”控件平仓，随后计算手续费、写入平仓记录、汇总统计并推送消息；
-    - 多条持仓（多仓 / 锁仓 / 多持仓）交由 monitor_multi_position_profit_loss 处理，本函数不平。
-
-    :param window: 可选交易主窗口，为空取 shared_data.trade_window
-    :return: True=已触发平仓；False=无持仓 / 非单条 / 未命中 / 平仓失败
-    """
     print(f"\r交易品种与窗口正在显示的品种代码不符，程序不能正确读取正在交易品种的盈亏，正在调用特殊方法监控交易状态！",
           flush=True, end="")
     ths_win_data = match_close_and_profit(window)
     if not ths_win_data:
         return False
-
-    # 仅处理单条持仓；多条交多仓监控
     if len(ths_win_data) != 1:
         return False
-
     row = next(iter(ths_win_data.values()))
     close_ctrl = row.get("close_ctrl")
     pnl_raw = row.get("pnl")
@@ -906,86 +800,89 @@ def close_single_position(window=None) -> bool:
                or shared_data.trade_menu_dict.get("ts_code")
                or shared_data.trade_menu_dict.get("产品代码")
                or shared_data.ts_code or "")
-
-    if close_ctrl is None or pnl_raw is None:
-        print_context("[close_single_position] 单条持仓缺少平仓控件或盈亏值，跳过")
+    if close_ctrl is None:
+        print_context("[close_single_position] 单条持仓缺少平仓控件，跳过")
         return False
-
-    try:
-        pnl = float(pnl_raw)
-    except (ValueError, TypeError):
-        print_context(f"[close_single_position] 盈亏值无法解析：{pnl_raw}，跳过")
-        return False
-
-    # 读取止盈止损阈值
     with shared_data.variables_rlock:
         pre_profit = shared_data.pre_profit
         pre_loss = shared_data.pre_loss
-
-    # 手数：优先完整合约代码，其次合约前缀，再次品种名，最后默认 1 手
     lots = shared_data.tscode_lots_dict.get(ts_code)
     if lots is None and ts_code:
         lots = shared_data.tscode_lots_dict.get(ts_code[:-4])
     if lots is None:
         lots = shared_data.tscode_lots_dict.get(variety, 1)
     lots = lots or 1
-
     strategy_id = shared_data.trade_menu_dict.get("rule_id", "unknow")
     trade_period = shared_data.trade_menu_dict.get("trade_period", "")
     total_pre_profit = pre_profit * lots
     total_pre_loss = pre_loss * lots
-
-    # 巡检日志：未命中时可直接从日志看出当前盈亏与阈值差距，避免误判为“没读到持仓”
+    pnl = None
+    if pnl_raw is not None:
+        try:
+            pnl = float(pnl_raw)
+        except (ValueError, TypeError):
+            pnl = None
+    pnl_show = f"{pnl:.2f}" if pnl is not None else "--"
     print(
         f"\r[close_single_position] 单仓巡检：品种={variety} 代码={ts_code} 方向={direction} "
-        f"手数={lots} 当前浮动盈亏={pnl:.2f} | 止盈阈值={total_pre_profit:.2f} 止损阈值={total_pre_loss:.2f}"
-    , flush=True, end="")
-
+        f"手数={lots} 当前浮动盈亏={pnl_show} | 止盈阈值={total_pre_profit:.2f} 止损阈值={total_pre_loss:.2f}"
+        , flush=True, end="")
     close_reason = ""
     hit = False
-    # 止盈触发
-    if pre_profit > 0 and pnl >= total_pre_profit - 0.02:
+    if _pnl_is_unreliable(pnl, total_pre_profit, total_pre_loss, raw_txt=pnl_raw):
+        print_context(f"[close_single_position] 盈亏读数不可信：{pnl_raw}，"
+                      f"止盈总额{total_pre_profit:.2f} / 止损总额{total_pre_loss:.2f}，按配置阈值兜底平仓")
+        if pre_profit > 0:
+            pnl = total_pre_profit
+            close_reason = (f"【单仓-{direction}】读数异常兜底止盈平仓，单手目标{pre_profit:.2f}，"
+                            f"{lots}手合计目标{total_pre_profit:.2f}\n（盈亏读数不可信，按配置止盈值兜底）")
+            hit = True
+        elif pre_loss < 0:
+            pnl = total_pre_loss
+            close_reason = (f"【单仓-{direction}】读数异常兜底止损平仓，单手目标{pre_loss:.2f}，"
+                            f"{lots}手合计目标{total_pre_loss:.2f}\n（盈亏读数不可信，按配置止损值兜底）")
+            hit = True
+        else:
+            print_context("[close_single_position] 读数不可信且未配置止盈/止损阈值，无法兜底，本轮跳过")
+            return False
+    elif pre_profit > 0 and pnl >= total_pre_profit - 0.02:
         close_reason = (f"【单仓-{direction}】止盈平仓，单手目标{pre_profit:.2f}，"
                         f"{lots}手合计目标{total_pre_profit:.2f}\n当前浮动盈利：{pnl:.2f}元")
         hit = True
-    # 止损触发
     elif pre_loss < 0 and pnl <= total_pre_loss + 0.02:
         close_reason = (f"【单仓-{direction}】止损平仓，单手目标{pre_loss:.2f}，"
                         f"{lots}手合计目标{total_pre_loss:.2f}\n当前浮动亏损：{pnl:.2f}元")
         hit = True
-
     if not hit:
         return False
-
     try:
-        # UI 操作加锁：聚焦窗口后点击该行全平控件
+        # 单仓已校验恰好 1 行，成交后期望全平控件个数变为 0
+        before_count = len(ths_win_data)
         with shared_data.ctrl_rlock:
             shared_data.trade_window.maximize()
             shared_data.trade_window.set_focus()
             sleep(0.5)
             close_ctrl.click_input()
+        # ========== 成交确认内循环：等待本行控件消失（个数减少），最长 20 秒；期间不记录、不推送 ==========
+        ok = _wait_close_confirmed(before_count)
         print_context(f"close_single_position 触发平仓：{close_reason}")
-
-        # 手续费、净利（手续费按合约代码查，品种名仅用于展示）
         fut_info = get_future_info(ts_code or variety, 0) if (ts_code or variety) else None
         per_lot_two_way_fee = (fut_info.get('fee', 0) * 2) if fut_info else 0
         total_fee = per_lot_two_way_fee * lots
         net_profit = pnl - total_fee
-
-        # 平仓成功后设置冷却，避免立即复购
+        # 单仓：平仓后本品种已无仓，设置 valid_time 冷却，防止短时间内重复开仓
         with shared_data.variables_rlock:
             shared_data.valid_time = datetime.now() + timedelta(minutes=shared_data.valid_trade_interval)
             print_context(f"【平仓点击成功，设置冷却】下次交易有效时间起点：{shared_data.valid_time}")
-
-        # 存档 + 今日汇总
         ut = getattr(shared_data, "user_type", 0)
         append_close_record(user_type=ut, pnl=pnl, ts_code=ts_code or variety,
                             strategy_id=strategy_id, trade_period=trade_period)
         stat = get_today_trade_stat()
         sim_cnt, sim_pnl = stat["sim_user"]
         real_cnt, real_pnl = stat["real_user"]
+        status_text = "✅成交确认成功" if ok else "⚠️20s超时，未识别持仓消失"
         full_msg = (
-            f"{close_reason}\n"
+            f"{close_reason}\n{status_text}\n"
             f"本次平仓手数：{lots}手\n"
             f"市值盈亏（涨跌差价）：{pnl:.2f}元\n"
             f"本次双边手续费：{total_fee:.2f}元\n"
@@ -995,17 +892,12 @@ def close_single_position(window=None) -> bool:
             f"【实盘账户】平仓次数：{real_cnt}，累计毛盈亏：{real_pnl:.2f}元"
         )
         send_msg(f"【单仓监控】自动平仓成功 - 品种：{variety or ts_code}\n{full_msg}")
-
-        # 重置 YAML 临时参数（对齐普通监控平仓动作）
-        reset_temp_params_in_yaml()
+        reset_temp_params_in_yaml(ts_code or variety)
         return True
-
     except Exception as e:
         err_msg = f"【单仓平仓异常】{str(e)}"
         print_context(err_msg)
-        send_msg(err_msg)
         return False
-
 
 if __name__ == "__main__":
     local_control()

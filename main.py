@@ -4,8 +4,8 @@ from core.monitor import monitor_profit_loss
 from public import shared_data
 from log.trade_log import setup_trade_loggers, stop_queue_listener
 from public.print_context import print_context
-from core.connect_ths import check_ths_status, ths_pre_check_thread
-from core.trade import order
+from tools.connect_ths import check_ths_status, ths_pre_check_thread
+from core.trade import order, reset_temp_params_in_yaml
 from data.collect_current_price import get_current_price
 from data.future_trend import merge_two_info_dict
 import tkinter as tk
@@ -512,10 +512,11 @@ def init_shared_data(user_type, ts_code, target_days, trade_futures_list, get_pr
     # else:
     #     shared_data.ts_code = trade_futures_list[0]  # 默认第一个为交易品种，如有改变再在交易窗口中切换
     shared_data.get_price_interval = get_price_interval  # 获取即时行情价格的时间间隔
-    # reset_temp_params_in_yaml()  # 初始化程序时按程序预定值写入策略文件
+
     clean_old_trade_db(dry_run=False)
     fetch_future_data()
     check_ths_status()  # 检查同花顺期货通启动状态
+    reset_temp_params_in_yaml(ts_code=shared_data.ts_code)  # 初始化程序时按程序预定值写入策略文件
 
 
 def main():

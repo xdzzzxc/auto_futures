@@ -51233,3 +51233,97 @@ AttributeError: 'function' object has no attribute 'start'
 2026-11-19 15:24:44 - simulation_user - INFO - main.py[501] init_shared_data - trace_id=INT - 开始初始化交易程序
 2026-11-19 15:29:26 - simulation_user - INFO - main.py[501] init_shared_data - trace_id=INT - 开始初始化交易程序
 2026-11-19 15:29:41 - simulation_user - INFO - main.py[501] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 11:56:18 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 13:04:10 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 13:19:47 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 13:26:06 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 14:08:19 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 14:32:34 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 14:39:39 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 14:41:27 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 14:53:55 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 17:24:09 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 22:34:11 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-20 22:40:15 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 12:04:44 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 12:05:30 - simulation_user - CRITICAL - main.py[35] global_exception_handler - trace_id=- - 【全局未捕获异常】程序崩溃
+Traceback (most recent call last):
+  File "E:\auto_futures\main.py", line 645, in <module>
+    main()
+  File "E:\auto_futures\main.py", line 551, in main
+    init_shared_data(user_type=0,
+  File "E:\auto_futures\main.py", line 518, in init_shared_data
+    check_ths_status()  # 检查同花顺期货通启动状态
+  File "E:\auto_futures\core\connect_ths.py", line 249, in check_ths_status
+    window = start_ths()
+  File "E:\auto_futures\core\connect_ths.py", line 105, in start_ths
+    raise RuntimeError(f"连接同花顺窗口超时，已重试{max_try_counts}次，请检查程序是否正常启动")
+RuntimeError: 连接同花顺窗口超时，已重试3次，请检查程序是否正常启动
+2026-11-21 12:06:21 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 17:26:23 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 17:48:39 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 17:53:01 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 17:55:30 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 18:18:23 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 18:24:11 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 20:05:27 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-21 20:21:14 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:01:35 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:12:20 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:13:20 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:16:40 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:19:16 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:21:20 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:25:53 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 09:26:40 - simulation_user - CRITICAL - main.py[35] global_exception_handler - trace_id=- - 【全局未捕获异常】程序崩溃
+Traceback (most recent call last):
+  File "E:\auto_futures\main.py", line 645, in <module>
+    main()
+  File "E:\auto_futures\main.py", line 551, in main
+    init_shared_data(user_type=0,
+  File "E:\auto_futures\main.py", line 518, in init_shared_data
+    check_ths_status()  # 检查同花顺期货通启动状态
+  File "E:\auto_futures\core\connect_ths.py", line 289, in check_ths_status
+    local_control()
+  File "E:\auto_futures\core\connect_ths.py", line 466, in local_control
+    set_lots()
+  File "E:\auto_futures\public\shared_data.py", line 492, in set_lots
+    ts_code = ths_common_control["期货合约"][0].window_text().strip()
+KeyError: '期货合约'
+2026-11-22 19:36:00 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 19:36:45 - simulation_user - CRITICAL - main.py[35] global_exception_handler - trace_id=- - 【全局未捕获异常】程序崩溃
+Traceback (most recent call last):
+  File "E:\auto_futures\main.py", line 645, in <module>
+    main()
+  File "E:\auto_futures\main.py", line 551, in main
+    init_shared_data(user_type=0,
+  File "E:\auto_futures\main.py", line 518, in init_shared_data
+    check_ths_status()  # 检查同花顺期货通启动状态
+  File "E:\auto_futures\core\connect_ths.py", line 251, in check_ths_status
+    local_control()
+  File "E:\auto_futures\core\connect_ths.py", line 466, in local_control
+    set_lots()
+  File "E:\auto_futures\public\shared_data.py", line 492, in set_lots
+    ts_code = ths_common_control["期货合约"][0].window_text().strip()
+KeyError: '期货合约'
+2026-11-22 19:39:02 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 20:02:24 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 20:35:36 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 20:58:00 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-22 21:28:54 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 10:49:17 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 10:53:44 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 10:56:32 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 11:07:49 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 11:09:27 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 20:59:53 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 21:00:17 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 22:36:52 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-23 22:46:57 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-24 08:56:26 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 16:46:50 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 17:03:43 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 17:44:44 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 17:47:49 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 17:55:57 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-11-27 18:00:43 - simulation_user - INFO - main.py[500] init_shared_data - trace_id=INT - 开始初始化交易程序
