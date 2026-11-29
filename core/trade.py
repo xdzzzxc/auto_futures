@@ -199,34 +199,35 @@ def reset_temp_params_in_yaml(ts_code: str):
         print_context(f"📂 当前操作的yaml绝对路径：{p}")
         print_context(f"📄 文件是否存在：{p.exists()}")
 
-        with variables_rlock:
-            with open(yaml_path, "r", encoding="utf-8") as f:
-                cfg = yaml.load(f) or {}
+        # 单独读盘，独立对象，不和全局config_pool共享引用
+        with open(yaml_path, "r", encoding="utf-8") as f:
+            cfg = yaml.load(f) or {}
+        # 隔离：深拷贝，防止这个cfg污染全局缓存
+        import copy
+        cfg = copy.deepcopy(dict(cfg))
 
-            print_context(f"🔍读取到的temp_params原值：{cfg.get('temp_params')}")
+        print_context(f"🔍读取到的temp_params原值：{cfg.get('temp_params')}")
 
-            # 保证temp_params一定是字典
-            if "temp_params" not in cfg or not isinstance(cfg["temp_params"], dict):
-                cfg["temp_params"] = {}
+        # 保证temp_params一定是字典
+        if "temp_params" not in cfg or not isinstance(cfg["temp_params"], dict):
+            cfg["temp_params"] = {}
 
-            # 重置：临时止盈止损置空；冷却时间恢复默认5
-            cfg["temp_params"]["temp_profit"] = None
-            cfg["temp_params"]["temp_loss"] = None
-            # 注意：trade_future_code 必须写在 temp_params 块内，与 sync_temp_params 的读取路径保持一致
-            cfg["temp_params"]["trade_future_code"] = ts_code or shared_data.ts_code
-            # cfg["temp_params"]["valid_trade_interval"] = 5  # 这里不能写回，因为我临时设置的目的就是在后阶段改变冷却时间间隔的
+        # 重置：临时止盈止损置空；冷却时间恢复默认5
+        cfg["temp_params"]["temp_profit"] = None
+        cfg["temp_params"]["temp_loss"] = None
+        # 注意：trading_future_code 必须写在 temp_params 块内，与 sync_temp_params 的读取路径保持一致
+        cfg["temp_params"]["trading_future_code"] = ts_code or shared_data.ts_code
+        # cfg["temp_params"]["valid_trade_interval"] = 5  # 这里不能写回，因为我临时设置的目的就是在后阶段改变冷却时间间隔的
 
-            with open(yaml_path, "w", encoding="utf-8") as f:
-                yaml.dump(cfg, f)
+        with open(yaml_path, "w", encoding="utf-8") as f:
+            yaml.dump(cfg, f)
 
-            # 写入后校验
-            with open(yaml_path, "r", encoding="utf-8") as f:
-                check_cfg = yaml.load(f) or {}
-
+        # 写入后校验
+        with open(yaml_path, "r", encoding="utf-8") as f:
+            check_cfg = yaml.load(f) or {}
         print_context(f"✅写入后校验 temp_params：{check_cfg.get('temp_params')}")
     except Exception as e:
         print_context(f"❌重置yaml temp_params失败: {str(e)}")
-
 
 
 def sync_temp_params(new_pool: dict):
@@ -244,12 +245,13 @@ def sync_temp_params(new_pool: dict):
     temp_hold_value = temp_params.get("temp_hold_value", 0)
     temp_direction = temp_params.get("temp_direction", "")
     temp_get_price_interval = temp_params.get("temp_get_price_interval")
-    trade_future_code = temp_params.get("trade_future_code", None)
-
+    trading_future_code = temp_params.get("trading_future_code", None)
+    print_context(f"[DEBUG] temp_params raw dict: {temp_params}")
+    print_context(f"[DEBUG] temp_lots_raw = {temp_lots_raw}, type={type(temp_lots_raw)}")
     # 1. 切换合约
-    if trade_future_code:
+    if trading_future_code:
         with variables_rlock:
-            shared_data.ts_code = trade_future_code
+            shared_data.ts_code = trading_future_code
         print_context(f"✅量化拟交易期货品种 >>> {shared_data.ts_code}")
 
     # 2. 临时手数 temp_lots（核心：只更新tscode_lots_dict，不碰default_lots_dict）
@@ -260,6 +262,7 @@ def sync_temp_params(new_pool: dict):
             if 1 <= lot_val <= 10:
                 with dict_rlock:
                     shared_data.tscode_lots_dict[shared_data.ts_code] = lot_val
+
                 with variables_rlock:
                     shared_data.lot_size = lot_val
                 print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易手数变更为：{lot_val}手")
@@ -284,13 +287,13 @@ def sync_temp_params(new_pool: dict):
             print_context(f"❌[临时参数] temp_get_price_interval 解析失败: {temp_get_price_interval}")
 
     # 4. 大盘方向 temp_direction
+
     if temp_direction:
         with variables_rlock:
             shared_data.direction = temp_direction
         print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]大盘走势已变更为：{temp_direction}")
     else:
-        with variables_rlock:
-            print_context(f"[{shared_data.ts_code}]今日交易大盘方向（已选，未变更）：{shared_data.direction}")
+        print_context(f"[{shared_data.ts_code}]今日交易大盘方向（已选，未变更）：{shared_data.direction}")
 
     # 5. 保本差值 temp_hold_value
     if temp_hold_value is not None and float(temp_hold_value) > 1:
@@ -344,12 +347,14 @@ def sync_temp_params(new_pool: dict):
     #     print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_loss 更新为 {0:.2f}")
 
 
-
-
 def load_config_pool(yaml_path: str):
     try:
         with open(yaml_path, "r", encoding="utf-8") as f:
             pool_data = yaml.load(f)
+        # 关键修复：转普通dict，切断ruamel CommentedMap引用污染
+        if pool_data is not None:
+            import copy
+            pool_data = copy.deepcopy(dict(pool_data))
         return pool_data
     except YAMLError as e:
         sound_warning()
@@ -359,6 +364,7 @@ def load_config_pool(yaml_path: str):
         sound_warning()
         print_context(f"❌ load_config_pool加载异常：{e}")
         return None
+
 
 
 def reload_config_pool(yaml_path: str) -> dict | None:

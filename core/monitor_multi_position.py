@@ -422,7 +422,7 @@ def _full_scan(window):
                     print_context("[lock_position_profit] 检测到存在持仓，但未找到全平控件，自动切回持仓面板")
                     with shared_data.ctrl_rlock:
                         try:
-                            pos_tab_ctrl.set_focus()
+                            # pos_tab_ctrl.set_focus()
                             pos_tab_ctrl.click_input()
                             _last_switch_pos_ts = now_ts
                         except Exception as e:

@@ -20,6 +20,7 @@ from public.shared_data import clean_old_trade_db, default_lots_dict
 from audio.play_alert import *
 from tools.fetch_future_trend import poll_stop_event, trend_poll_loop
 from core.monitor_multi_position import is_lock_position, monitor_multi_position_profit_loss
+from tools.read_write_yaml import write_yaml
 
 TIMEOUT_SEC = 6
 
@@ -415,6 +416,9 @@ def set_stop_loss():
     win.mainloop()
 
 def set_lot_size():
+    import tkinter as tk
+    from tkinter import messagebox
+
     win = tk.Tk()
     win.title("设置交易手数")
     win.geometry("240x110")
@@ -443,16 +447,22 @@ def set_lot_size():
             win.after_cancel(timer_id)
             timer_id = None
         try:
-            val = int(entry.get().strip())
+            raw_text = entry.get().strip()
+            val = int(raw_text)
             if 1 <= val <= 10:
                 lot_result = val
+                # 自动 / 人工，统一更新 shared_data.lot_size
+                shared_data.lot_size = val
                 if is_auto:
                     print_context(f"程序自动输入交易手数的默认值：{lot_result}手")
+                    shared_data.lot_size = val
                 else:
                     print_context(f"人工手动输入交易手数值：{lot_result}手")
+                    shared_data.lot_size = val
                 win.destroy()
             else:
                 messagebox.showerror("输入错误", "手数必须是1~10之间整数！")
+                shared_data.lot_size = 1
         except ValueError:
             messagebox.showerror("输入错误", "请输入整数！")
 
@@ -479,15 +489,22 @@ def set_lot_size():
 
     win.mainloop()
 
-    if lot_result == 1 or lot_result is None:
-        lot_result = shared_data.default_lots_dict.get(shared_data.ts_code[:-4], 1)
-        shared_data.tscode_lots_dict.update({shared_data.ts_code: lot_result})
-        print_context(f"✅ 程序已使用期货券商的默认交易手数：{lot_result}手")
-        return lot_result
-    else:
-        shared_data.tscode_lots_dict.update({shared_data.ts_code: lot_result})
-        print_context(f"✅ 已设置交易手数：{lot_result}手")
-        return lot_result
+    # ========== 弹窗结束后逻辑（重点修复：仅取消时才加载默认手数） ==========
+    with shared_data.dict_rlock:
+        ts_code = shared_data.ts_code
+        if lot_result is None:
+            # 用户点了取消：使用品种默认手数
+            prefix = ts_code[:-4] if len(ts_code) >= 4 else ""
+            lot_result = shared_data.default_lots_dict.get(prefix, 1)
+            shared_data.tscode_lots_dict[ts_code] = lot_result
+            print_context(f"✅ 已取消手动输入，使用品种默认交易手数：{lot_result}手")
+        else:
+            # 用户手动确认 / 超时自动确认：直接写入合约缓存，不再覆盖
+            shared_data.tscode_lots_dict[ts_code] = lot_result
+            print_context(f"✅ 已保存合约[{ts_code}]交易手数：{lot_result}手")
+
+    return lot_result
+
 
 
 def init_shared_data(user_type, ts_code, target_days, trade_futures_list, get_price_interval=2):
@@ -506,11 +523,7 @@ def init_shared_data(user_type, ts_code, target_days, trade_futures_list, get_pr
     set_lot_size()   # 【新增】弹出手数输入框
     set_stop_loss()  # 设置期货品种的固定止损止盈值
     shared_data.target_days = target_days
-    shared_data.quote_list = trade_futures_list
-    # if ts_code in trade_futures_list:
-    #     shared_data.ts_code = ts_code
-    # else:
-    #     shared_data.ts_code = trade_futures_list[0]  # 默认第一个为交易品种，如有改变再在交易窗口中切换
+
     shared_data.get_price_interval = get_price_interval  # 获取即时行情价格的时间间隔
 
     clean_old_trade_db(dry_run=False)
@@ -554,6 +567,7 @@ def main():
                      get_price_interval=5,
                      trade_futures_list=["m2701", "c2701"])
 
+
     # 定义所有线程
     price_thread = threading.Thread(target=get_current_price, name="PriceThread", daemon=True)
     order_thread = threading.Thread(target=order, name="OrderThread", daemon=True)
@@ -579,6 +593,9 @@ def main():
     print(">>> 成功启动 防屏保、杀广告窗口线程！")
     watchdog.start()
     print(">>> 成功开启 同花顺应用应用程序监控线程！")
+    # 写入交易默认值到对应策略文件节点：temp_params
+    write_yaml()
+    print_context(f"已完成默认交易参数配置！ - [ {datetime.now().strftime('%H:%M:%S')}] ]")
 
     # ===== 新增：开盘价获取放到独立子线程，休市等待不再阻塞主线程 =====
     # open_price_thread = threading.Thread(target=get_open_price, name="OpenPriceThread", daemon=True)

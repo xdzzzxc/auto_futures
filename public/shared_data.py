@@ -61,17 +61,17 @@ ths_common_control = {}  # 交易平台常用控件字典,此处为多进程管�
 condition_control = {}  # 条件单窗口控件映射字典
 logger: logging.Logger | None = None  # 根据用户选择的日志器
 quote_list = ["m2701", "c2701"]  # 默认要从东方财富网获取开盘价等信息的期货品种
-ts_code = ""  # 期货商品代码（如au2601)通过人工手动选择后作为本次交易主体品种
-default_tscode = "c2701"  # 当在无人进入期货交易时，自动选择该期货品种作为当日的交易品种
+ts_code = "ma2701"  # 期货商品代码（如au2601)通过人工手动选择后作为本次交易主体品种
+default_tscode = "m2701"  # 当在无人进入期货交易时，自动选择该期货品种作为当日的交易品种
 # search_future_list = []  # 待搜索的期货商品代码列表
 open_price = {}  # 交易品种开盘价信息：trade.order()
 pre_profit = 80  # 手动设置固定止盈值
 pre_loss = 0  # 手动设置固定止损值
 hold_value = 0  # 手动设置云保本值（取价差值）
 target_days = 15  # 从tu_share获取ts_code历史行情数据（天数）
-lot_size = 1  # 期货买卖手数，默认值1，不同商品规定必须最少多少手
+lot_size = 8  # 期货买卖手数，默认值1，不同商品规定必须最少多少手
 tscode_lots_dict = {}  # 当日交易期货品种的手数设置
-default_lots_dict = {"m": 1, "c": 1, "ma": 3, "jd": 2}  # 这里是券商规定的最少手数，当修改策略文件时也可自定义当日品种的交易手数，但必须是大于等默认手数值。
+default_lots_dict = {"m": 1, "c": 2, "ma": 3, "jd": 2}  # 这里是券商规定的最少手数，当修改策略文件时也可自定义当日品种的交易手数，但必须是大于等默认手数值。
 direction_dict = {}  # 期货品种大盘走势字典，品种来源于：quote_list = {"m2611", "c2611", "jd2611"}
 direction = direction_dict.get(ts_code, "sideways")  # 如果有专业推荐，直接写买多-Rise、卖空-Fall，否则由历史数据与今日开盘价来确定多空方向
 
@@ -477,48 +477,80 @@ def simulate_input(window, ctrl, value):
     return True
 
 
-def set_lots():
-    global ts_code
-    window = trade_window
-    # 安全取控件，不存在直接返回None
-    lot_ctrl_list = ths_common_control.get("手数")
-    if not lot_ctrl_list:
-        print_context(f"⚠️[set_lots] ths_common_control 找不到【手数】控件，跳过UI填充，仅内存生效")
-        return
-    fut_ctrl = lot_ctrl_list
+def set_lots(fut_code: str = None, lots: int = None) -> bool:
+    global lot_size, ts_code
+    # use_code = fut_code or ts_code
+    # # use_lots = lots if lots is not None else lot_size
+    # use_lots = tscode_lots_dict.get(use_code)
+    # if not use_code or use_lots <= 0:
+    #     return False
 
-    # 读取界面当前合约（控件缺失/读取异常时回退到全局 ts_code，避免 KeyError 中断）
-    code_ctrl = ths_common_control.get("期货代码")
-    ui_code = ""
-    if code_ctrl:
-        try:
-            ui_code = code_ctrl.window_text().strip()
-        except Exception:
-            ui_code = ""
-    with variables_rlock:
-        if ui_code:
-            ts_code = ui_code
-    print_context(f"[set_lots DEBUG] 界面读到合约：{ts_code}")
-
-    with dict_rlock:
-        old_cache_val = tscode_lots_dict.get(ts_code, "不存在")
-        prefix = ts_code[:-4] if len(ts_code) >= 4 else ""
-        default_val = default_lots_dict.get(prefix, 1)
-        fut_lots = tscode_lots_dict.get(ts_code, default_val)
-    print_context(f"[set_lots DEBUG] 前缀:{prefix} 缓存原值:{old_cache_val} 目标手数:{fut_lots}")
-
-    if fut_lots < 1 or fut_lots > 10:
-        print_context(f"[set_lots DEBUG] 手数 {fut_lots} 超出范围，跳过设置")
-        return
-
-    print_context(f"[set_lots DEBUG] 准备输入 {fut_lots} 手")
-    simulate_input(ctrl=fut_ctrl, window=window, value=str(fut_lots))
-    fut_ctrl.type_keys("{ENTER}")
-    sleep(0.2)
-
-    with dict_rlock:
-        tscode_lots_dict[ts_code] = fut_lots
-    print_context(f"[set_lots DEBUG] 今日期货交易目标：{ts_code} -> {fut_lots}手！")
+    try:
+        with ctrl_rlock:
+            lot_ctrl = ths_common_control.get("手数")
+            code_ctrl = ths_common_control.get("期货代码")
+            ts_code = fut_code or code_ctrl.window_text().lower().strip()
+            use_lots = tscode_lots_dict.get(ts_code, default_lots_dict.get(ts_code[:-4], 1))
+            trade_window.set_focus()
+            trade_window.maximize()
+            code_ctrl.set_text(ts_code)
+            sleep(random.uniform(0.5, 1))
+            print_context(f"[{datetime.now().strftime('%H:%M:%S')}] - 程序检测到目前交易合约 >>> {ts_code} 的交易手数是: {use_lots} 手！")
+            lot_ctrl.set_text(str(use_lots))
+        return True
+    except Exception as e:
+        print(f"\r设置手数失败：{e}", flush=True, end='')
+        return False
+    # global ts_code
+    # window = trade_window
+    # # 安全取控件，不存在直接返回None
+    # with ctrl_rlock:
+    #     lot_ctrl = ths_common_control.get("手数")
+    # if not lot_ctrl:
+    #     print_context(f"⚠️[set_lots] ths_common_control 找不到【手数】控件，跳过UI填充，仅内存生效")
+    #     return
+    #
+    #
+    # # 读取界面当前合约（控件缺失/读取异常时回退到全局 ts_code，避免 KeyError 中断）
+    # with ctrl_rlock:
+    #     code_ctrl = ths_common_control.get("期货代码")
+    # ui_code = ""
+    # if code_ctrl:
+    #     try:
+    #         ui_code = code_ctrl.window_text().strip()
+    #     except Exception:
+    #         ui_code = ""
+    # with variables_rlock:
+    #     if ui_code:
+    #         ts_code = ui_code
+    # print_context(f"[set_lots DEBUG] 界面读到合约：{ts_code}")
+    #
+    # with dict_rlock:
+    #     old_cache_val = tscode_lots_dict.get(ts_code, "不存在")
+    #     prefix = ts_code[:-4] if len(ts_code) >= 4 else ""
+    #     default_val = default_lots_dict.get(prefix, 1)
+    #     fut_lots = tscode_lots_dict.get(ts_code, lot_size)
+    #     lots = max(fut_lots, default_val)
+    # print_context(f"[set_lots DEBUG] 前缀:{prefix} 缓存原值:{old_cache_val} 目标手数:{fut_lots}")
+    #
+    # if fut_lots < 1 or fut_lots > 10:
+    #     print_context(f"[set_lots DEBUG] 手数 {fut_lots} 超出范围，跳过设置")
+    #     return
+    #
+    # print_context(f"[set_lots DEBUG] 合约[{ts_code}]交易手数： {lots} 手")
+    # with variables_rlock:
+    #     trade_window.set_focus()
+    #     trade_window.maximize()
+    #     lot_ctrl.set_text(lot_size)
+    # # print_context(f"lot_ctrl-type:({lot_ctrl._control_types})")
+    # # print_context(f'手数控件类型：{lot_ctrl.window_text()}')
+    # # simulate_input(ctrl=lot_ctrl, window=window, value=str(fut_lots))
+    # # lot_ctrl.type_keys("{ENTER}")
+    # sleep(0.2)
+    #
+    # with dict_rlock:
+    #     tscode_lots_dict[ts_code] = fut_lots
+    # print_context(f"[set_lots DEBUG] 今日期货交易目标：{ts_code} -> {fut_lots}手！")
 
 
 

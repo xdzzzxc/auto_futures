@@ -1,3 +1,6 @@
+"""
+本模块是专用行情变化写入数据到yaml策略文件
+"""
 from ruamel.yaml import YAML, YAMLError
 from public.shared_data import yaml_rlock
 from public.shared_data import get_data_cache_dir

@@ -12,6 +12,7 @@ from public.shared_data import (click_position_ctrl, is_trade_status, is_trade_p
                                 variables_rlock, trade_window, connect_ths)
 from log.trade_log import setup_trade_loggers
 import os, json
+# from tools.connect_ths import set_lots
 # 导入计数写入函数
 from core.private import append_close_record
 from tools.connect_ths import set_loss_profit

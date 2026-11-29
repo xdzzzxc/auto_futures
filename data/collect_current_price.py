@@ -11,7 +11,7 @@ from public.shared_data import click_control
 BUFFER_MAX_NUM_NORMAL = 200
 # BUFFER_MAX_NUM_EARLY = 3  # 开盘前5分钟阈值：3条
 
-def get_current_price(ts_code="m2701"):
+def get_current_price(ts_code=None):
     from public.shared_data import simulate_input
     price_patten = re.compile(r"^\d+\.\d+$|^\d+$")
     is_printed = False
@@ -26,14 +26,14 @@ def get_current_price(ts_code="m2701"):
     # 内部工具函数：实时获取界面当前合约
     def get_ui_contract():
         with ctrl_rlock:
-            new_ts_code = code_ctrl.window_text().strip()
+            new_ts_code = code_ctrl.window_text().strip().lower()
             shared_data.ts_code = new_ts_code if new_ts_code else ts_code
             return new_ts_code
 
     # 初始化界面合约
     current_ui_code = get_ui_contract()
     if not current_ui_code:
-        default_code = ts_code if ts_code else shared_data.ts_code if shared_data.ts_code else "m2609"
+        default_code = ts_code if ts_code else shared_data.ts_code if shared_data.ts_code else shared_data.default_tscode
         if lock_ctrl.is_enabled():
             simulate_input(code_ctrl, window, default_code)
             lock_ctrl.click_input()
@@ -46,6 +46,9 @@ def get_current_price(ts_code="m2701"):
     # 主采集循环，每 get_price_interval(5秒) 读取一次价格
     while True:
         new_ui_code = get_ui_contract()
+        # 将公共模块中的ts_code赋值为目前展示的合约代码,并确保自动准确回溯交易手数
+        with shared_data.variables_rlock:
+            shared_data.ts_code = new_ui_code
         # 检测合约切换：强制落库所有缓存数据
         if new_ui_code and new_ui_code != current_ui_code:
             with shared_data.variables_rlock:

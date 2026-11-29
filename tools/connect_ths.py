@@ -12,7 +12,7 @@ from pywinauto.keyboard import send_keys
 
 from public import shared_data
 from public.close_ad_window import close_ad_windows
-from public.shared_data import (simulate_input, click_position_ctrl, is_trade_period, is_trade_status)
+from public.shared_data import (simulate_input, click_position_ctrl, set_lots)
 from tools import unlock_mouse
 from tools.play_alert import *
 from tools.set_cloud_bills import set_cloud_bills
@@ -459,7 +459,7 @@ def local_control():
         lock_ctrl.click_input()
         sleep(UI_CLICK_DELAY)
         print_context(f"您拟将交易的期货品种代码是：{ts_code}，程序已将其锁定，请在开盘或开市后再次确认！")
-
+    set_lots()
     # 设置期货品种的交易手数
     # lock_contract_and_set_lots_thread = threading.Thread(target=lock_contract_and_set_lots, name="MainMonitorThread", daemon=True)
     # lock_contract_and_set_lots_thread.start()
@@ -821,100 +821,100 @@ def set_lots():
 
 
 
-# def lock_contract_and_set_lots():
-#     """
-#     永久常驻while True，flag只控制是否执行合约看护逻辑
-#     flag=False 时休眠，不退出线程；flag=True 全天候校验合约，不一致就修正，保证和 shared_data.ts_code 对齐
-#     每5s一轮，自动对齐 shared_data.ts_code
-#     """
-#     interval = 5
-#     # print_context("合约看护循环【永久常驻｜全天候校验】启动")
-#     while True:
-#         # 仅 flag 关闭才休眠；去掉非交易时段判断，全天候校验
-#         if not shared_data.lock_contract_and_set_lots_flag:
-#             print_context("合约看护：flag关闭，休眠")
-#             time.sleep(interval)
-#             continue
-#
-#         # ========== 开启看护逻辑（全天候执行） ==========
-#         try:
-#             with shared_data.ctrl_rlock:
-#                 fut_edit_ctrl = shared_data.ths_common_control.get("期货代码", None)
-#                 lock_btn_ctrl = shared_data.ths_common_control.get("商品锁", None)
-#                 lots_ctrl = shared_data.ths_common_control.get("手数", None)
-#         except Exception:
-#             print_context("lock_contract_and_set_lots：控件定位失败")
-#             continue
-#
-#         target_ts_code = shared_data.ts_code.strip().lower()
-#         try:
-#             ui_code = fut_edit_ctrl.window_text().strip().lower()
-#             if ui_code != target_ts_code:
-#                 print_context(f"⚠️ 合约不一致，UI:{ui_code} 目标:{target_ts_code}，切换为今日交易品种代码 {target_ts_code}")
-#                 # 解锁：统一不管当前是否enabled，都尝试解锁（兼容UI状态滞后）
-#                 # 先解锁，等待启用
-#                 lock_btn_ctrl.click_input()
-#                 t0 = time.perf_counter()
-#                 unlock_ok = False
-#                 while time.perf_counter() - t0 < 2.0:
-#                     if fut_edit_ctrl.is_enabled():
-#                         unlock_ok = True
-#                         break
-#                     time.sleep(0.15)
-#                 if not unlock_ok:
-#                     print_context("解锁失败，本轮跳过")
-#                     time.sleep(0.2)
-#                     continue
-#
-#                 # 填写合约：优先set_text，失败 fallback 按键输入
-#                 write_success = False
-#                 try:
-#                     fut_edit_ctrl.set_text(target_ts_code)
-#                     time.sleep(0.35)
-#                 except Exception as e:
-#                     print_context("set_text()方法失败，改用模拟方式输入！")
-#                     fut_edit_ctrl.click_input()
-#                     send_keys("^a")
-#                     time.sleep(0.12)
-#                     send_keys("{BACKSPACE}")
-#                     time.sleep(0.12)
-#                     fut_edit_ctrl.type_keys(target_ts_code)
-#                     time.sleep(0.7)
-#
-#                 # 重读校验，增加一次重试读取（应对UIA缓存）
-#                 for _ in range(3):
-#                     new_ui_code = fut_edit_ctrl.window_text().strip().upper()
-#                     if new_ui_code == target_ts_code:
-#                         write_success = True
-#                         break
-#                     time.sleep(0.2)
-#
-#                 if not write_success:
-#                     print_context(f"合约写入校验失败，UI读到:{new_ui_code}")
-#                     time.sleep(interval)
-#                     continue
-#
-#                 # 上锁并确认锁定
-#                 lock_btn_ctrl.click_input()
-#                 t0 = time.perf_counter()
-#                 lock_ok = False
-#                 while time.perf_counter() - t0 < 2.0:
-#                     if not fut_edit_ctrl.is_enabled():
-#                         lock_ok = True
-#                         break
-#                     time.sleep(0.15)
-#                 if lock_ok:
-#                     print_context(f"✅ {target_ts_code} 锁定成功")
-#                 else:
-#                     print_context("⚠️ 上锁校验未通过")
-#
-#             # 合约一致，自动执行手数设置
-#             set_lots()
-#
-#         except Exception as e:
-#             print_context(f"lock_contract_and_set_lots 异常：{repr(e)}")
-#
-#         time.sleep(interval)
+def lock_contract_and_set_lots():
+    """
+    永久常驻while True，flag只控制是否执行合约看护逻辑
+    flag=False 时休眠，不退出线程；flag=True 全天候校验合约，不一致就修正，保证和 shared_data.ts_code 对齐
+    每5s一轮，自动对齐 shared_data.ts_code
+    """
+    interval = 5
+    # print_context("合约看护循环【永久常驻｜全天候校验】启动")
+    while True:
+        # 仅 flag 关闭才休眠；去掉非交易时段判断，全天候校验
+        if not shared_data.lock_contract_and_set_lots_flag:
+            print_context("合约看护：flag关闭，休眠")
+            time.sleep(interval)
+            continue
+
+        # ========== 开启看护逻辑（全天候执行） ==========
+        try:
+            with shared_data.ctrl_rlock:
+                fut_edit_ctrl = shared_data.ths_common_control.get("期货代码", None)
+                lock_btn_ctrl = shared_data.ths_common_control.get("商品锁", None)
+                lots_ctrl = shared_data.ths_common_control.get("手数", None)
+        except Exception:
+            print_context("lock_contract_and_set_lots：控件定位失败")
+            continue
+
+        target_ts_code = shared_data.ts_code.strip().lower()
+        try:
+            ui_code = fut_edit_ctrl.window_text().strip().lower()
+            if ui_code != target_ts_code:
+                print_context(f"⚠️ 合约不一致，UI:{ui_code} 目标:{target_ts_code}，切换为今日交易品种代码 {target_ts_code}")
+                # 解锁：统一不管当前是否enabled，都尝试解锁（兼容UI状态滞后）
+                # 先解锁，等待启用
+                lock_btn_ctrl.click_input()
+                t0 = time.perf_counter()
+                unlock_ok = False
+                while time.perf_counter() - t0 < 2.0:
+                    if fut_edit_ctrl.is_enabled():
+                        unlock_ok = True
+                        break
+                    time.sleep(0.15)
+                if not unlock_ok:
+                    print_context("解锁失败，本轮跳过")
+                    time.sleep(0.2)
+                    continue
+
+                # 填写合约：优先set_text，失败 fallback 按键输入
+                write_success = False
+                try:
+                    fut_edit_ctrl.set_text(target_ts_code)
+                    time.sleep(0.35)
+                except Exception as e:
+                    print_context("set_text()方法失败，改用模拟方式输入！")
+                    fut_edit_ctrl.click_input()
+                    send_keys("^a")
+                    time.sleep(0.12)
+                    send_keys("{BACKSPACE}")
+                    time.sleep(0.12)
+                    fut_edit_ctrl.type_keys(target_ts_code)
+                    time.sleep(0.7)
+
+                # 重读校验，增加一次重试读取（应对UIA缓存）
+                for _ in range(3):
+                    new_ui_code = fut_edit_ctrl.window_text().strip().upper()
+                    if new_ui_code == target_ts_code:
+                        write_success = True
+                        break
+                    time.sleep(0.2)
+
+                if not write_success:
+                    print_context(f"合约写入校验失败，UI读到:{new_ui_code}")
+                    time.sleep(interval)
+                    continue
+
+                # 上锁并确认锁定
+                lock_btn_ctrl.click_input()
+                t0 = time.perf_counter()
+                lock_ok = False
+                while time.perf_counter() - t0 < 2.0:
+                    if not fut_edit_ctrl.is_enabled():
+                        lock_ok = True
+                        break
+                    time.sleep(0.15)
+                if lock_ok:
+                    print_context(f"✅ {target_ts_code} 锁定成功")
+                else:
+                    print_context("⚠️ 上锁校验未通过")
+
+            # 合约一致，自动执行手数设置
+            set_lots()
+
+        except Exception as e:
+            print_context(f"lock_contract_and_set_lots 异常：{repr(e)}")
+
+        time.sleep(interval)
 
 
 

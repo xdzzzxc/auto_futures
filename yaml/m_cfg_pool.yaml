@@ -5,14 +5,14 @@ common_conditions:
   - expr: "not is_cooling()"
 
 temp_params:
-  temp_profit:
+  temp_profit: 200
   temp_loss:
-  valid_trade_interval: 2
+  valid_trade_interval: 5
   temp_lots: 1
-  temp_hold_value:
-  temp_direction:
+  temp_hold_value: 10
+  temp_direction: sideways
   temp_get_price_interval: 1
-  trade_future_code: m2701
+  trading_future_code: m2701
 
 strategy_001:
   comment: 开盘下单配置参数>9:00-9:05 21:00-21:05,大盘rise或者sideways,高开且K线为rise则买多并设置止盈固定值
