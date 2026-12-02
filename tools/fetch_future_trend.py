@@ -1,7 +1,7 @@
 # future_news_trend.py
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 import chardet
 import requests
 from lxml import etree
@@ -13,7 +13,12 @@ from public import shared_data
 from public.agent import get_headers
 from public.print_context import print_context
 from public.shared_data import direction_dict, dict_rlock
+import os
+from public.shared_data import get_data_cache_dir
+import json
 
+TREND_JSON_PATH = os.path.join(get_data_cache_dir(), "trade_log", "trend.json")
+print(TREND_JSON_PATH)
 # ===================== 配置常量 =====================
 # 预编译正则
 RE_FUTURE_CN = re.compile(r"-\s*([^\s，。；]+?)期货")
@@ -318,6 +323,81 @@ def fetch_future_trend(ts_code: str) -> Tuple[str, str, Dict]:
 
     return (final_trend, final_text, final_dict)
 
+def save_trend_record(ts_code: str, trend: str, info_text: str):
+    """
+    改造：
+    1. 结构：合约为key，每条带record_time
+    2. 同合约：最新一条trend和本次一样 → 不追加
+    3. 自动清理超过5天的历史记录
+    """
+    print_context(f"===== 进入save_trend_record, ts={ts_code}, trend={trend} =====")
+    now = datetime.now()
+    record_time_str = now.strftime("%Y%m%d%H%M%S")
+    # 5天时间阈值
+    cutoff_time = now - timedelta(days=5)
+    json_folder = os.path.dirname(TREND_JSON_PATH)
+    os.makedirs(json_folder, exist_ok=True)
+
+    with dict_rlock:
+        # 初始化根结构
+        root = {}
+        if os.path.exists(TREND_JSON_PATH):
+            try:
+                with open(TREND_JSON_PATH, "r", encoding="utf-8") as f:
+                    root = json.load(f)
+            except Exception as e:
+                print_context(f"[trend.json] 读取损坏，重置文件: {e}")
+                root = {}
+
+        # 拿到当前合约列表，没有则新建数组
+        record_list = root.get(ts_code, [])
+
+        # 【去重判断】取最后一条记录对比trend
+        skip_add = False
+        if len(record_list) > 0:
+            last_item = record_list[-1]
+            if last_item.get("trend") == trend:
+                skip_add = True
+                print_context(f"[trend.json] 同合约最新走势一致，跳过写入：{ts_code} trend={trend}")
+
+        if not skip_add:
+            new_item = {
+                "record_time": record_time_str,
+                "trend": trend,
+                "info_text": info_text
+            }
+            record_list.append(new_item)
+            root[ts_code] = record_list
+            print_context(f"[trend.json] 追加记录 {ts_code} -> {trend} : {info_text}")
+
+        # ========== 自动清理：过滤5天以内的记录 ==========
+        for contract_code in list(root.keys()):
+            arr = root[contract_code]
+            new_arr = []
+            for item in arr:
+                try:
+                    # 解析 record_time 字符串
+                    dt_item = datetime.strptime(item["record_time"], "%Y%m%d%H%M%S")
+                    if dt_item >= cutoff_time:
+                        new_arr.append(item)
+                    # 小于cutoff_time → 直接丢弃，不加入new_arr
+                except Exception as e:
+                    print_context(f"[trend.json] 丢弃时间格式异常记录: {item}, err={e}")
+            root[contract_code] = new_arr
+            # 空列表就删掉合约key，精简文件
+            if len(root[contract_code]) == 0:
+                del root[contract_code]
+
+        # 写回磁盘 + flush刷盘
+        try:
+            with open(TREND_JSON_PATH, "w", encoding="utf-8") as f:
+                json.dump(root, f, ensure_ascii=False, indent=2)
+                f.flush()
+            print_context(f"[trend.json] 写入成功！")
+        except Exception as e:
+            print_context(f"[trend.json] 写入失败异常: {e}")
+    print_context(f"[trend.json] 追加记录结束")
+
 # ===================== 轮询全局停止信号 =====================
 poll_stop_event = threading.Event()
 
@@ -345,39 +425,94 @@ def in_trade_window(now: datetime, mode: str) -> bool:
 def trend_poll_loop(interval_min: int = 5, mode: str = "split"):
     """
     :param interval_min: 轮询间隔，单位分钟
-    :param mode: split / full
+    :param mode: split / full（mode参数现在保留兼容，不再使用时段判断）
     输出打印：{"m2701":"rise"}
+    ✅ 修改：移除交易时段判断，全天无限制轮询
     """
-    print_context(f"【资讯轮询线程启动】mode={mode} interval={interval_min}min")
+    print_context(f"【资讯轮询线程启动】全天无限制模式 interval={interval_min}min")
     try:
         while not poll_stop_event.is_set():
             now = datetime.now()
             with shared_data.variables_rlock:
                 ts_code = shared_data.ts_code or shared_data.default_tscode
             result_map: Dict[str, str] = {}
-            if in_trade_window(now, mode):
-                try:
-                    trend, info_text, judge_dict = fetch_future_trend(ts_code)
-                except Exception as e:
-                    print_context(f"[{now.strftime('%H:%M:%S')}]【资讯拉取异常】{ts_code}, err={str(e)}")
-                    poll_stop_event.wait(timeout=interval_min * 60)
-                    continue
-                # 只写一次共享变量
-                with shared_data.variables_rlock:
-                    shared_data.direction = trend
-                with dict_rlock:
-                    direction_dict[ts_code] = trend
-                result_map[ts_code] = trend
-                # 写入对应合约yaml
-                write_cfg(root_key="temp_params", sub_key="temp_direction", new_value=trend, ts_code=None)
-                print_context(
-                    f"[{datetime.now().strftime('%H:%M:%S')}]【资讯轮询结果】{result_map} | trend={trend} | {info_text}"
-                )
+            # ========== 删除原来的 in_trade_window 判断，不再限制时段 ==========
+            try:
+                trend, info_text, judge_dict = fetch_future_trend(ts_code)
+            except Exception as e:
+                print_context(f"[{now.strftime('%H:%M:%S')}]【资讯拉取异常】{ts_code}, err={str(e)}")
+                poll_stop_event.wait(timeout=interval_min * 60)
+                continue
+            # 只写一次共享变量
+            with shared_data.variables_rlock:
+                shared_data.direction = trend
+            with dict_rlock:
+                direction_dict[ts_code] = trend
+            result_map[ts_code] = trend
+            # 写入yaml
+            write_cfg(root_key="temp_params", sub_key="temp_direction", new_value=trend, ts_code=None)
+            # 写入trend.json
+            save_trend_record(ts_code, trend, info_text)
+            print_context(
+                f"[{datetime.now().strftime('%H:%M:%S')}]【资讯轮询结果】{result_map} | trend={trend} | {info_text}"
+            )
             poll_stop_event.wait(timeout=interval_min * 60)
     finally:
         # 线程退出时关闭浏览器
         PlaywrightSingleton.close()
         print_context("【资讯轮询线程退出】")
 
+def load_trend_records():
+    """加载原始全量走势记录（所有合约、5天内全部数据）"""
+    with dict_rlock:
+        if not os.path.exists(TREND_JSON_PATH):
+            return {}
+        try:
+            with open(TREND_JSON_PATH, "r", encoding="utf-8") as f:
+                root = json.load(f)
+            return root
+        except Exception:
+            return {}
+
+def get_trend_stat(ts_code: str):
+    """
+    读取trend.json，统计指定合约今日资讯走势统计
+    :param ts_code: 合约代码，如 m2701
+    :return: {"change_cnt": 今日走势变化次数, "current_trend": 最新走势}
+    """
+    today_str = datetime.now().strftime("%Y%m%d")
+    with dict_rlock:
+        if not os.path.exists(TREND_JSON_PATH):
+            return {"change_cnt": 0, "current_trend": None}
+        try:
+            with open(TREND_JSON_PATH, "r", encoding="utf-8") as f:
+                root = json.load(f)
+        except Exception as e:
+            print_context(f"[get_trend_stat] 读取json异常: {e}")
+            return {"change_cnt": 0, "current_trend": None}
+
+        record_list = root.get(ts_code, [])
+        today_records = []
+        for item in record_list:
+            try:
+                rt = item["record_time"]
+                rt_date = rt[:8]  # YYYYMMDD
+                if rt_date == today_str:
+                    today_records.append(item)
+            except Exception as e:
+                print_context(f"[get_trend_stat] 记录解析跳过: {item}, err={e}")
+
+        change_cnt = len(today_records) - 1 if len(today_records) > 0 else 0
+        current_trend = today_records[-1]["trend"] if today_records else None
+        return {
+            "change_cnt": change_cnt,
+            "current_trend": current_trend
+        }
+
+
+
+
 if __name__ == '__main__':
-    trend_poll_loop(mode='full', interval_min=1)
+    # trend_poll_loop(mode='full', interval_min=1)
+    print(get_trend_stat(ts_code="m2701"))
+    pass

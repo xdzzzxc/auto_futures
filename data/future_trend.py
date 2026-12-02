@@ -31,7 +31,7 @@ FUTURES_MAP = {
     "sa": "纯碱", "rm": "菜粕", "ma": "甲醇", "ta": "PTA",
     "pf": "短纤", "ur": "尿素", "cy": "棉纱", "sf": "硅铁",
     "rb": "螺纹钢", "hc": "热轧卷板", "wr": "线材", "ss": "不锈钢",
-    "al": "铝", "pb": "铅", "zn": "锌", "nr": "20号胶"
+    "al": "铝", "pb": "铅", "zn": "锌", "nr": "20号胶", "au": "黄金", "ag": "白银", "cu": "沪铜"
 }
 
 # 品种别名扩充，提升资讯匹配命中率
@@ -105,7 +105,7 @@ def filter_by_white_list(src_dict: Dict[str, List[str]]) -> Dict[str, List[str]]
 
 
 # ===================== 主爬取函数：金投网资讯 =====================
-def query_future_info(url="https://futures.cngold.org/qsyw/", headers: dict = None):
+def query_future_info(url="https://futures.cngold.org/qsyw/index.html", headers: dict = None):
     """
     :param url: 资讯页面
     :param headers: 请求头，如果传入None，简单默认UA，你可以继续用get_headers()
@@ -171,7 +171,7 @@ def query_future_info(url="https://futures.cngold.org/qsyw/", headers: dict = No
             if res:
                 trend, _score = res
             else:
-                trend = "sideways"
+                trend = "no_info"
             matched[contract] = [trend, full]
             break
 
@@ -289,7 +289,7 @@ def merge_two_info_dict() -> Dict[str, List[str]]:
     for contract in shared_data.quote_list:
         if contract in merged:
             v = merged[contract]
-            if v[0] == "noinfo":
+            if v[0] == "no_info":
                 direction_dict[contract] = "sideways"
             else:
                 direction_dict[contract] = v[0]
@@ -305,9 +305,6 @@ def merge_two_info_dict() -> Dict[str, List[str]]:
 # ===================== 测试运行 =====================
 if __name__ == "__main__":
     # 测试时手动给quote_list赋值，正式运行由公共模块初始化
-    shared_data.quote_list = ["m2711"]
-    # res = get_data_from_em()
-    # print(res)
-    # # print(query_future_info())
-    # # print("-"*50)
+    # shared_data.quote_list = ["m2711"]
+
     print(merge_two_info_dict())

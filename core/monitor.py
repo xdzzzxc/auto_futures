@@ -162,19 +162,24 @@ def monitor_profit_loss():
                 sleep(0.5)
                 close_ctrl.click_input()
 
+            # =========【重点：自动平仓点击立刻设置冷却，满足你的需求】=========
+            with shared_data.variables_rlock:
+                shared_data.valid_time = datetime.now() + timedelta(minutes=shared_data.valid_trade_interval)
+                print_context(f"【自动平仓点击，立即设置冷却】下次交易有效时间起点：{shared_data.valid_time}")
+            # =================================================================
+
             lots = shared_data.tscode_lots_dict.get(ts_code_arg, 1)
             fut_info = get_future_info(ts_code_arg, 0)
             per_lot_two_way_fee = fut_info.get('fee', 0) * 2
             total_fee = per_lot_two_way_fee * lots
             net_profit = profit_arg - total_fee
 
-            # 成交确认内循环：等待本行控件消失（个数减少），最长 20 秒；确认后再设冷却、记录、推送
+            # 成交确认内循环：等待本行控件消失（个数减少），最长 20 秒；确认后再重置yaml
             ok = _wait_close_confirmed(before_count)
             status_text = "✅成交确认成功" if ok else "⚠️20s超时，未识别持仓消失"
-            # 单仓：平仓后本品种已无仓，设置 valid_time 冷却，防止短时间内重复开仓
-            with shared_data.variables_rlock:
-                shared_data.valid_time = datetime.now() + timedelta(minutes=shared_data.valid_trade_interval)
-                print_context(f"【平仓点击成功，设置冷却】下次交易有效时间起点：{shared_data.valid_time}")
+
+            if ok:
+                reset_temp_params_in_yaml(ts_code_arg)
 
             ut = getattr(shared_data, "user_type", 0)
             append_close_record(user_type=ut, pnl=profit_arg, ts_code=ts_code_arg,
@@ -193,10 +198,8 @@ def monitor_profit_loss():
                 f"【实盘账户】平仓次数：{real_cnt}，累计毛盈亏：{real_pnl:.2f}元"
             )
             send_msg(f"自动平仓成功 - 品种：{ts_code_arg}\n{full_msg}")
-            reset_temp_params_in_yaml(ts_code_arg)
 
         except Exception as e:
-
             print_context(f"平仓失败：{str(e)}")
             with shared_data.dict_rlock:
                 if original_pre_profit is not None:

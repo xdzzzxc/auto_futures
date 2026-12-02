@@ -419,7 +419,7 @@ def _full_scan(window):
             if has_position and pos_tab_ctrl is not None:
                 now_ts = time.time()
                 if now_ts - _last_switch_pos_ts >= POS_PANEL_SWITCH_INTERVAL:
-                    print_context("[lock_position_profit] 检测到存在持仓，但未找到全平控件，自动切回持仓面板")
+                    # print_context("[lock_position_profit] 检测到存在持仓，但未找到全平控件，自动切回持仓面板")
                     with shared_data.ctrl_rlock:
                         try:
                             # pos_tab_ctrl.set_focus()
@@ -863,24 +863,30 @@ def close_single_position(window=None) -> bool:
             shared_data.trade_window.set_focus()
             sleep(0.5)
             close_ctrl.click_input()
-        # ========== 成交确认内循环：等待本行控件消失（个数减少），最长 20 秒；期间不记录、不推送 ==========
+
+        # =========【重点：自动平仓点击立刻设置冷却】=========
+        with shared_data.variables_rlock:
+            shared_data.valid_time = datetime.now() + timedelta(minutes=shared_data.valid_trade_interval)
+            print_context(f"【自动平仓点击，立即设置冷却】下次交易有效时间起点：{shared_data.valid_time}")
+        # ==================================================
+
         ok = _wait_close_confirmed(before_count)
         print_context(f"close_single_position 触发平仓：{close_reason}")
         fut_info = get_future_info(ts_code or variety, 0) if (ts_code or variety) else None
         per_lot_two_way_fee = (fut_info.get('fee', 0) * 2) if fut_info else 0
         total_fee = per_lot_two_way_fee * lots
         net_profit = pnl - total_fee
-        # 单仓：平仓后本品种已无仓，设置 valid_time 冷却，防止短时间内重复开仓
-        with shared_data.variables_rlock:
-            shared_data.valid_time = datetime.now() + timedelta(minutes=shared_data.valid_trade_interval)
-            print_context(f"【平仓点击成功，设置冷却】下次交易有效时间起点：{shared_data.valid_time}")
+
+        status_text = "✅成交确认成功" if ok else "⚠️20s超时，未识别持仓消失"
+        if ok:
+            reset_temp_params_in_yaml(ts_code or variety)
+
         ut = getattr(shared_data, "user_type", 0)
         append_close_record(user_type=ut, pnl=pnl, ts_code=ts_code or variety,
                             strategy_id=strategy_id, trade_period=trade_period)
         stat = get_today_trade_stat()
         sim_cnt, sim_pnl = stat["sim_user"]
         real_cnt, real_pnl = stat["real_user"]
-        status_text = "✅成交确认成功" if ok else "⚠️20s超时，未识别持仓消失"
         full_msg = (
             f"{close_reason}\n{status_text}\n"
             f"本次平仓手数：{lots}手\n"
@@ -892,12 +898,12 @@ def close_single_position(window=None) -> bool:
             f"【实盘账户】平仓次数：{real_cnt}，累计毛盈亏：{real_pnl:.2f}元"
         )
         send_msg(f"【单仓监控】自动平仓成功 - 品种：{variety or ts_code}\n{full_msg}")
-        reset_temp_params_in_yaml(ts_code or variety)
         return True
     except Exception as e:
         err_msg = f"【单仓平仓异常】{str(e)}"
         print_context(err_msg)
         return False
+
 
 if __name__ == "__main__":
     local_control()

@@ -16,13 +16,13 @@ from public.sync_time import sync_time
 from data.get_quote import get_open_price
 from data.db_price import flush_remain_buffer
 from public.anti_screensaver import main_daemon
-from public.shared_data import clean_old_trade_db, default_lots_dict
+from public.shared_data import clean_old_trade_db
 from audio.play_alert import *
-from tools.fetch_future_trend import poll_stop_event, trend_poll_loop
+from tools.fetch_future_trend import trend_poll_loop
 from core.monitor_multi_position import is_lock_position, monitor_multi_position_profit_loss
-from tools.read_write_yaml import write_yaml
+from tools.read_write_yaml import write_yaml, open_yaml_file
 
-TIMEOUT_SEC = 6
+TIMEOUT_SEC = 30
 
 def global_exception_handler(exc_type, exc_value, exc_traceback):
     if issubclass(exc_type, KeyboardInterrupt):
@@ -564,7 +564,7 @@ def main():
     init_shared_data(user_type=0,
                      target_days=15,
                      ts_code="",
-                     get_price_interval=5,
+                     get_price_interval=1,
                      trade_futures_list=["m2701", "c2701"])
 
 
@@ -572,7 +572,6 @@ def main():
     price_thread = threading.Thread(target=get_current_price, name="PriceThread", daemon=True)
     order_thread = threading.Thread(target=order, name="OrderThread", daemon=True)
     monitor_thread = threading.Thread(target=monitor_profit_loss, name="MonitorThread", daemon=True)
-    # reget_open_price_thread = threading.Thread(target=get_open_price, name="ReGetOpenPriceThread", daemon=True)
     anti_thread = threading.Thread(target=main_daemon, name="AntiThread", daemon=True)
     watchdog = threading.Thread(target=ths_pre_check_thread, name="WatchdogThread", daemon=True)
     is_lock_position_thread = threading.Thread(target=is_lock_position, name="IsLockPositionThread", daemon=True)
@@ -587,8 +586,6 @@ def main():
     order_thread.start()
     monitor_thread.start()  # 放在后面if判断分支
     print(">>> 成功启动 自动交易监控线程！")
-    # reget_open_price_thread.start()
-    print(">>> 成功启动 获取品种开盘价信息线程！")
     anti_thread.start()
     print(">>> 成功启动 防屏保、杀广告窗口线程！")
     watchdog.start()
@@ -596,7 +593,8 @@ def main():
     # 写入交易默认值到对应策略文件节点：temp_params
     write_yaml()
     print_context(f"已完成默认交易参数配置！ - [ {datetime.now().strftime('%H:%M:%S')}] ]")
-
+    # 打开交易品种的策略文件
+    open_yaml_file()
     # ===== 新增：开盘价获取放到独立子线程，休市等待不再阻塞主线程 =====
     # open_price_thread = threading.Thread(target=get_open_price, name="OpenPriceThread", daemon=True)
     # open_price_thread.start()

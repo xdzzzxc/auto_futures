@@ -3,8 +3,11 @@ import pandas as pd
 import threading
 from time import sleep
 from datetime import datetime, timedelta
+
+from sympy.sets.fancysets import Naturals0
+
 from data.get_quote import get_open_price
-from data.db_price import read_db, batch_write_price
+from data.db_price import read_db, batch_write_price, get_three_anchor_price
 from public.jiaoyisuo import get_future_info
 from public import shared_data
 from public.print_context import print_context
@@ -19,6 +22,7 @@ from public.shared_data import (click_position_ctrl,
                                 ths_common_control,
                                 simulate_input)
 from tools.connect_ths import set_loss_profit
+from tools.fetch_future_trend import get_trend_stat
 import ast
 from core.monitor import auto_trade
 import signal
@@ -240,7 +244,7 @@ def sync_temp_params(new_pool: dict):
     temp_params = new_pool.get("temp_params", {})
     temp_profit = temp_params.get("temp_profit")
     temp_loss = temp_params.get("temp_loss")
-    temp_valid_trade_interval = temp_params.get("valid_trade_interval")
+    temp_valid_trade_interval = temp_params.get("temp_valid_trade_interval")
     temp_lots_raw = temp_params.get("temp_lots")
     temp_hold_value = temp_params.get("temp_hold_value", 0)
     temp_direction = temp_params.get("temp_direction", "")
@@ -434,7 +438,7 @@ def get_db_data(ts_code, k_minutes=None):
             df = None
 
         # 判断是否满足数据条件
-        if df is not None and not df.empty and len(df) >= 5:
+        if df is not None and not df.empty and len(df) >= 3:
             print_context(f"读取到 [{ts_code}] 实时价格记录共 {len(df)} 条！")
             break
 
@@ -549,7 +553,7 @@ def get_db_data(ts_code, k_minutes=None):
         # 筛选10点之后数据，time列支持datetime类型
         # data_df["dt"] = pd.to_datetime(data_df["dt"])
         after_10_df = data_df[data_df["dt"].dt.time >= pd.to_datetime("10:00:00").time()].copy()
-        print_context(f"10:00:00以后价格表：\n{after_10_df}")
+        # print_context(f"10:00:00以后价格表：\n{after_10_df}")
         if after_10_df.empty:
             return {
                 "cnt_above": None, "cnt_below": None, "cnt_eq": None, "total": 0,
@@ -688,6 +692,31 @@ def get_market_ctx(ts_code=None):
     # db_data_with_eng = rename_dict_keys(db_data, trans_map)
     # market_ctx.update(db_data_with_eng)
     market_ctx.update(db_data)
+    # 增加三个锚点价格数据到market_ctx
+    anchor_price = get_three_anchor_price(full_ts_code=actual_code)
+    if anchor_price["price_23"] is None:
+        price_23 = None
+    else:
+        price_23 = anchor_price["price_23"][0]
+    if anchor_price["price_11"] is None:
+        price_11 = None
+    else:
+        price_11 = anchor_price["price_11"][0]
+    if anchor_price["price_15"] is None:
+        price_15 = None
+    else:
+        price_15 = anchor_price["price_15"][0]
+    market_ctx["price_23"] = price_23
+    market_ctx["price_11"] = price_11
+    market_ctx["price_15"] = price_15
+    # 期货券商资讯 - 走势
+    trend_temp = get_trend_stat(ts_code=actual_code)
+    change_cnt = trend_temp.get("change_cnt", 0)
+    current_trend = trend_temp.get("current_trend", None)
+    market_ctx["current_trend"] = current_trend
+    market_ctx["change_cnt"] = change_cnt
+
+
     cur_time = datetime.now()
     market_ctx["小时"] = cur_time.hour
     # market_ctx["hour"] = cur_time.hour
@@ -718,11 +747,11 @@ def get_market_ctx(ts_code=None):
     shared_data.market_ctx_dict.update(eval_ctx)
     eval_ctx = rename_dict_keys(eval_ctx, trans_map)
 
-    try:
-        ctx_dump = pprint.pformat(eval_ctx, depth=3, width=140, compact=False)
-        print_context(f"程序已获取 [{actual_code}] 期货品种的相关数据，等待条件匹配成立时下单！\n{ctx_dump}")
-    except Exception as e:
-        print_context(e)
+    # try:
+    #     ctx_dump = pprint.pformat(eval_ctx, depth=3, width=140, compact=False)
+    #     print_context(f"程序已获取 [{actual_code}] 期货品种的相关数据，等待条件匹配成立时下单！\n{ctx_dump}")
+    # except Exception as e:
+    #     print_context(e)
     return eval_ctx
 
 
@@ -1070,7 +1099,7 @@ def order(ts_code=None):
                     if no_print > 10:
                         with shared_data.variables_rlock:
                             v_time = shared_data.valid_time
-                        print(f"\r[{datetime.now().strftime('%H:%M:%S')}]-当前不满足交易条件 - {' '.join(reasons)}", flush=True, end="")
+                            print(f"\r[{datetime.now().strftime('%H:%M:%S')}]-当前不满足交易条件 - {' '.join(reasons)}", flush=True, end="")
                         no_print = 0
                     sleep(1)
                     continue
@@ -1247,59 +1276,28 @@ def order(ts_code=None):
                                 final_cloud_profit = profit_price
                                 final_cloud_loss = loss_price
 
-                            # ===== 【修正版】云保本差值 hold_value 计算 =====
-                            final_cloud_break = 0
-                            candidate_A = 0.0
-                            # 候选A：有合法云止盈价时，按开仓价与云止盈价的价差*0.9
-                            if final_cloud_profit and final_cloud_profit > 0:
-                                candidate_A = abs(cur_price - final_cloud_profit) * 0.9
-
-                            candidate_B = 0.0
-                            # 候选B：只要单手pre_profit>0，就按公式：pre_profit * 0.9 / coefficient
-                            # 重点：这里的 pre_profit 必须是【单手金额】，不是总金额！
-                            if shared_data.pre_profit > 0 and coefficient > 0:
-                                candidate_B = shared_data.pre_profit * 0.9 / coefficient
-
-                            # ---------------- temp_hold_value 优先逻辑【新增】----------------
-                            temp_params = current_pool.get("temp_params", {})
-                            temp_hold_val = temp_params.get("temp_hold_value", 0)
-                            if (temp_hold_val or 0) > 0:
-                                pick_spread = temp_hold_val
-                                print_context(f"📌临时参数生效：temp_hold_value={temp_hold_val}，跳过自动保本测算")
-                            else:
-                                pick_spread = max(candidate_A, candidate_B)
-                            # ----------------------------------------------------------------
-
-                            final_cloud_break = int(pick_spread) if pick_spread > 0 else 0
-
-                            print_context(
-                                f"📐保本差值测算: candidate_A(云价价差)={candidate_A:.2f}, "
-                                f"candidate_B(pre_profit折算)={candidate_B:.2f}, "
-                                f"pre_profit(单手)={shared_data.pre_profit:.2f}, coefficient={coefficient} → 最终hold_value={final_cloud_break}"
-                            )
-
-                            # =====新规则保本差值计算方法=====
+                            # ===== 【方案A 修正版】云保本差值 hold_value 计算（只保留新规则） =====
                             temp_params = current_pool.get("temp_params", {})
                             temp_hold_val = temp_params.get("temp_hold_value", 0)
                             if temp_hold_val is None:
                                 temp_hold_val = 0
 
-                            # 规则分支：优先判断是否存在有效固定止盈pre_profit
-                            if shared_data.pre_profit > 0:
-                                # 有固定止盈：保本差值 = (pre_profit / coefficient)
-                                if coefficient > 0:
-                                    pick_spread = (shared_data.pre_profit / coefficient)
+                            if (temp_hold_val or 0) > 0:
+                                pick_spread = temp_hold_val
+                                print_context(f"📌临时参数生效：temp_hold_value={temp_hold_val}，跳过自动保本测算")
+                            else:
+                                if shared_data.pre_profit > 0 and coefficient > 0:
+                                    # 有固定止盈：保本差值 = (pre_profit / coefficient)
+                                    pick_spread = shared_data.pre_profit / coefficient
+                                    print_context(
+                                        f"📐保本差值【固定止盈分支】：pre_profit={shared_data.pre_profit:.2f}, coefficient={coefficient}, lot_size={lot_size} → pick_spread={pick_spread:.2f}"
+                                    )
                                 else:
                                     pick_spread = 0
-                                print_context(
-                                    f"📐保本差值【固定止盈分支】：pre_profit={shared_data.pre_profit:.2f}, coefficient={coefficient}, lot_size={lot_size} → pick_spread={pick_spread:.2f}"
-                                )
-                            else:
-                                # 无有效固定止盈：使用temp_hold_value，0/空则不启用保本
-                                pick_spread = temp_hold_val
-                                print_context(
-                                    f"📐保本差值【临时参数分支】：pre_profit无有效值，使用temp_hold_value={temp_hold_val}"
-                                )
+                                    print_context(f"📐保本差值【临时参数分支】：pre_profit无有效值，temp_hold_value={temp_hold_val}，不启用保本")
+
+                            final_cloud_break = int(pick_spread) if pick_spread > 0 else 0
+                            # ----------------------------------------------------------------
 
                             print_context(f"📌策略已配置pre_profit/pre_loss，使用策略原始云参数，保本值由盈亏计算")
                             shared_data.hold_value = final_cloud_break
@@ -1325,7 +1323,6 @@ def order(ts_code=None):
                                 set_loss_profit()
                             except Exception as e:
                                 print_context(f"⚠️调用set_loss_profit设置云条件单异常：{str(e)}")
-
                         except Exception as e:
                             # 捕获auto_trade及后续下单业务异常
                             err_txt = f"order内下单业务异常：{str(e)}\n{traceback.format_exc()}"
@@ -1348,20 +1345,8 @@ def order(ts_code=None):
         print(err_txt, flush=True)
         sleep(1)
 
+
 if __name__ == "__main__":
-    reset_temp_params_in_yaml(ts_code="m2701")
-    # exit()
-    # from core.connect_ths import local_control
-
-    # shared_data.ts_code = "m2701"
-    # res = get_market_ctx(ts_code=shared_data.ts_code)
-    # print(res)
-    # local_control()
-    # select_best_trade_rule(ts_code='m2701')
-    # order()
-    exit()
-
-    # reset_temp_params_in_yaml("c2701")
     try:
         res = get_market_ctx()
         print("get_market_ctx 返回：", res)

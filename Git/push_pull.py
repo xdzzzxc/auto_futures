@@ -126,11 +126,81 @@ def git_push(branch="main", commit_msg="auto futures update"):
         print(f"\r推送异常：{e}", flush=True, end="")
         return False
 
+def git_print_log(limit: int = 10, branch: str = "main"):
+    """
+    打印本地分支精简提交记录
+    :param limit: 最多展示多少条
+    :param branch: 分支名
+    """
+    try:
+        repo = Repo(project_path)
+        # 读取日志，按时间倒序
+        commits = list(repo.iter_commits(branch, max_count=limit))
+        print(f"\n===== 本地 {branch} 最近 {len(commits)} 条提交记录 =====")
+        for c in commits:
+            short_hash = c.hexsha[:7]
+            msg = c.message.strip()
+            dt = c.committed_datetime.strftime("%Y-%m-%d %H:%M:%S")
+            print(f"[{short_hash}] {dt} | {msg}")
+        return True
+    except Exception as e:
+        print(f"\r读取本地提交日志异常：{e}", flush=True, end="")
+        return False
+
+
+def git_print_remote_log(limit: int = 10, branch: str = "main"):
+    """
+    打印远程 origin 分支精简提交记录
+    """
+    try:
+        repo = Repo(project_path)
+        origin = repo.remote("origin")
+        origin.fetch(branch)
+        ref = f"origin/{branch}"
+        commits = list(repo.iter_commits(ref, max_count=limit))
+        print(f"\n===== 远程 {ref} 最近 {len(commits)} 条提交记录 =====")
+        for c in commits:
+            short_hash = c.hexsha[:7]
+            msg = c.message.strip()
+            dt = c.committed_datetime.strftime("%Y-%m-%d %H:%M:%S")
+            print(f"[{short_hash}] {dt} | {msg}")
+        return True
+    except Exception as e:
+        print(f"\r读取远程提交日志异常：{e}", flush=True, end="")
+        return False
+
+
+def git_show_commit(commit_hash: str):
+    """
+    查看单次提交：改动文件列表 + 信息
+    commit_hash 支持前7位短hash，例如 f672120
+    """
+    try:
+        repo = Repo(project_path)
+        c = repo.commit(commit_hash)
+        short_hash = c.hexsha[:7]
+        print(f"\n===== 提交 {short_hash} 详情 =====")
+        print(f"时间：{c.committed_datetime.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"备注：{c.message.strip()}")
+        print("改动文件：")
+        diffs = c.diff(c.parents[0] if c.parents else None)
+        for d in diffs:
+            print(f"  {d.change_type} | {d.a_path}")
+        return True
+    except Exception as e:
+        print(f"\r读取提交详情异常：{e}", flush=True, end="")
+        return False
 
 
 if __name__ == '__main__':
     git_push()  # 将本地文件上传到GIT仓库
     # git_pull()  # 从GIT仓库拉取文件到本地项目文件夹
     # 单独拉取文件
-    # git_pull_single_file("core/trade.py", branch="main")
+    # git_pull_single_file("data/db_price.py", branch="main")
+    # 打印本地最近5条
+    # git_print_log(5)
+    # 打印远程最近5条
+    # git_print_remote_log(5)
+    # 查看指定提交改动文件
+    # git_show_commit("f672120")
     pass

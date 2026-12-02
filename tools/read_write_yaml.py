@@ -1,8 +1,10 @@
 from functools import lru_cache
 from typing import Optional
 from ruamel.yaml import YAML
+from public import shared_data
 from public.shared_data import *
 import os
+import subprocess  # 新增
 from public.shared_data import get_data_cache_dir
 
 # 不要用typ="safe"！保留原生ruamel
@@ -20,6 +22,7 @@ print("common_strategy_path =", common_strategy_path)
 
 @lru_cache(maxsize=256)
 def get_valid_strategy_path(fut_code: str = None):
+    fut_code = shared_data.ts_code if fut_code is None else fut_code
     if fut_code is None:
         print_context("合约代码无效！")
         return None
@@ -38,7 +41,6 @@ def get_valid_strategy_path(fut_code: str = None):
 
 
 def read_yaml(fut_code: str = None, node: str = "temp_params") -> Optional[dict]:
-
     if fut_code is None:
         print("[read_yaml] 缺少有效的合约代码！")
         return None
@@ -58,7 +60,8 @@ def read_yaml(fut_code: str = None, node: str = "temp_params") -> Optional[dict]
         print(f"[read_yaml err] {yaml_file_path}: {e}")
         return None
 
-def write_yaml(fut_code: str=None, node: str = "temp_params") -> bool:
+
+def write_yaml(fut_code: str = None, node: str = "temp_params") -> bool:
     # 【警告】依赖全局变量，多线程不安全！仅应急使用
     fut_code = ts_code if fut_code is None else fut_code
     if fut_code is None:
@@ -121,6 +124,34 @@ def write_yaml(fut_code: str=None, node: str = "temp_params") -> bool:
         return False
 
 
+# ========== 新增完成的 open_yaml_file ==========
+def open_yaml_file(fut_code: str = None):
+    """
+    根据fut_code拿到对应的策略yaml，用VSCode打开
+    fut_code不传，默认取shared_data.ts_code
+    """
+    file_path = get_valid_strategy_path(fut_code)
+    if file_path is None:
+        print("[open_yaml_file] 未找到有效策略文件路径！")
+        return False
+    if not os.path.exists(file_path):
+        print(f"[open_yaml_file] 文件不存在：{file_path}")
+        return False
+
+    print(f"[open_yaml_file] VSCode打开文件：{file_path}")
+    try:
+        # shell=True 适配windows，不阻塞
+        subprocess.Popen(["code", file_path], shell=True)
+        return True
+    except FileNotFoundError:
+        print("[open_yaml_file] 错误：找不到code命令！")
+        print("👉 解决方案：重装VSCode，勾选【Add to PATH】；或者改用下面vscode绝对路径写法")
+        # 备选，改成你自己vscode的exe路径，示例：
+        # subprocess.Popen([r"C:\Users\你的用户名\AppData\Local\Programs\Microsoft VS Code\Code.exe", file_path], shell=True)
+        return False
+    except Exception as e:
+        print(f"[open_yaml_file] 打开异常: {e}")
+        return False
 
 
 if __name__ == '__main__':
@@ -130,4 +161,4 @@ if __name__ == '__main__':
     # print("读取temp_params：", res)
     # print(type(res))
     ok = write_yaml(fut_code="m2701")
-
+    open_yaml_file("m2701")  # 测试：打开m2701对应的yaml

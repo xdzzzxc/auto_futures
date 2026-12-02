@@ -177,4 +177,4 @@ def get_future_info(symbol: str, trade_price=0) -> Dict[str, Any] | None:
 
 
 if __name__ == "__main__":
-    print(get_future_info("fu3649"))
+    print(get_future_info("m2701"))
