@@ -1,9 +1,8 @@
 from pathlib import Path
 from public.shared_data import get_data_cache_dir
-from git import Repo
+from git import Repo, GitCommandError
 
 project_path = Path(get_data_cache_dir()).parent.parent
-# print(f"git工作目录 >>> {project_path}")
 
 
 def git_pull_single_file(file_path, branch="main"):
@@ -17,7 +16,9 @@ def git_pull_single_file(file_path, branch="main"):
     try:
         repo = Repo(project_path)
         origin = repo.remote("origin")
-        # 只fetch目标分支，不抓取全部远程分支
+        ref_name = f"origin/{branch}"
+
+        # 只 fetch 目标分支，刷新远程追踪
         origin.fetch(branch)
 
         p = Path(file_path)
@@ -27,17 +28,23 @@ def git_pull_single_file(file_path, branch="main"):
             rel_p = p
         rel_p = str(rel_p)
 
-        # 保护：检测目标文件本地是否存在未提交修改，防止意外覆盖丢失代码
-        changed_files = [item.a_path for item in repo.index.diff(None)]
-        untracked_files = repo.untracked_files
-        if rel_p in changed_files or rel_p in untracked_files:
+        # 更可靠判断：该文件是否有未提交改动（含 untracked）
+        if repo.is_dirty(path=rel_p, untracked_files=True):
             print(f"\r⚠️ 本地文件 {rel_p} 存在未提交改动，禁止覆盖，请先提交或备份", flush=True, end="")
             return False
 
-        # 检出远程分支上该文件，覆盖本地
-        repo.git.checkout(f"origin/{branch}", "--", rel_p)
-        print(f"\r✅ 文件 {rel_p} 已从远程{branch}覆盖本地", flush=True, end="")
+        target_commit = repo.commit(ref_name)
+        short_hash = target_commit.hexsha[:7]
+        print(f"\rℹ️ 单文件拉取来源：{ref_name} 提交 {short_hash}", flush=True, end="")
+
+        # 检出远程版本覆盖本地
+        repo.git.checkout(ref_name, "--", rel_p)
+        print(f"\r✅ 文件 {rel_p} 已从远程 {branch}（{short_hash}）覆盖本地", flush=True, end="")
         return True
+
+    except GitCommandError as ge:
+        print(f"\r单独拉取文件 git 命令异常：{ge.stderr}", flush=True, end="")
+        return False
     except Exception as e:
         print(f"\r单独拉取文件异常：{e}", flush=True, end="")
         return False
@@ -48,29 +55,33 @@ def git_pull(branch="main"):
         repo = Repo(project_path)
         origin = repo.remote("origin")
         print("正在拉取远程完整代码并覆盖本地...")
-        # 1. 拉取远程所有最新提交
         origin.fetch()
-        # 2. 硬重置本地分支，完全对齐远程，丢弃本地所有修改
-        repo.index.reset(commit=f"origin/{branch}", hard=True)
-        # 3. 删除本地未跟踪的文件/文件夹，彻底清理多余本地文件
+        ref = f"origin/{branch}"
+        target_commit = repo.commit(ref)
+        short_hash = target_commit.hexsha[:7]
+        repo.index.reset(commit=ref, hard=True)
         repo.git.clean("-fd")
-        print("\r✅ 远程代码已完全覆盖本地", flush=True, end="")
+        print(f"\r✅ 远程代码已完全覆盖本地，对齐提交 {short_hash}", flush=True, end="")
         return True
+
+    except GitCommandError as ge:
+        print(f"\r拉取覆盖 git 命令异常：{ge.stderr}", flush=True, end="")
+        return False
     except Exception as e:
         print(f"\r拉取覆盖异常：{e}", flush=True, end="")
         return False
 
+
 def git_push_files(file_list: list, branch="main", commit_msg="auto futures update"):
     """
     只提交并推送指定文件列表
-    :param file_list: list[Path/str]，文件相对/绝对路径，例如 ["data/a.json", Path("config/setting.yaml")]
+    :param file_list: list[Path/str]，文件相对/绝对路径
     :param branch: 推送分支
     :param commit_msg: 提交备注
     :return: bool
     """
     try:
         repo = Repo(project_path)
-        # 把路径转为相对于仓库根目录的字符串
         rel_files = []
         for fp in file_list:
             p = Path(fp)
@@ -80,29 +91,38 @@ def git_push_files(file_list: list, branch="main", commit_msg="auto futures upda
                 rel_p = p
             rel_files.append(str(rel_p))
 
-        # add 指定文件，不再 add(all=True)
         repo.git.add(rel_files)
 
-        # 【优化】仅判断本次待提交文件是否存在变更，不受仓库其他untracked文件干扰
         has_change = False
         for f in rel_files:
             if repo.is_dirty(path=f, untracked_files=True):
                 has_change = True
                 break
-        if has_change:
-            repo.index.commit(commit_msg)
-        else:
+
+        if not has_change:
             print("文件无变更，无需提交推送")
             return True
 
-        print("正在推送远程更新......")
+        new_commit = repo.index.commit(commit_msg)
+        short_hash = new_commit.hexsha[:7]
+        print(f"已生成本地提交 {short_hash}，正在推送远程更新......")
+
         origin = repo.remote("origin")
-        # 先fetch刷新远端状态，保证force-with-lease校验准确
         origin.fetch(branch)
-        # 安全强推 --force-with-lease
         origin.push(f"{branch}:{branch}", force_with_lease=True)
-        print("\r✅ 指定文件推送完毕！", flush=True, end="")
+
+        # 推送成功后刷新本地远程追踪指针
+        origin.fetch(branch)
+        print(f"\r✅ 指定文件推送完毕！远程已同步提交 {short_hash}", flush=True, end="")
         return True
+
+    except GitCommandError as ge:
+        stderr = ge.stderr
+        if "force-with-lease" in stderr.lower() and "rejected" in stderr.lower():
+            print(f"\r❌ 推送被拒绝：远端已有新提交，force-with-lease 冲突，先拉取合并", flush=True, end="")
+        else:
+            print(f"\r推送 git 命令异常：{stderr}", flush=True, end="")
+        return False
     except Exception as e:
         print(f"\r推送异常：{e}", flush=True, end="")
         return False
@@ -111,30 +131,41 @@ def git_push_files(file_list: list, branch="main", commit_msg="auto futures upda
 def git_push(branch="main", commit_msg="auto futures update"):
     try:
         repo = Repo(project_path)
-        # git add .
         repo.git.add(all=True)
-        # 存在变更才提交，避免空提交报错
+
         if repo.is_dirty(untracked_files=True):
-            repo.index.commit(commit_msg)
-        print("正在推送远程更新......")
+            new_commit = repo.index.commit(commit_msg)
+            short_hash = new_commit.hexsha[:7]
+            print(f"已生成本地提交 {short_hash}，正在推送远程更新......")
+        else:
+            print("仓库无变更，无需提交推送")
+            return True
+
         origin = repo.remote("origin")
         origin.fetch(branch)
         origin.push(f"{branch}:{branch}", force_with_lease=True)
-        print("\r✅ 推送完毕！", flush=True, end="")
+
+        # 推送成功后刷新远程追踪
+        origin.fetch(branch)
+        print(f"\r✅ 推送完毕！远程已同步提交 {short_hash}", flush=True, end="")
         return True
+
+    except GitCommandError as ge:
+        stderr = ge.stderr
+        if "force-with-lease" in stderr.lower() and "rejected" in stderr.lower():
+            print(f"\r❌ 推送被拒绝：远端已有新提交，force-with-lease 冲突，先拉取合并", flush=True, end="")
+        else:
+            print(f"\r推送 git 命令异常：{stderr}", flush=True, end="")
+        return False
     except Exception as e:
         print(f"\r推送异常：{e}", flush=True, end="")
         return False
 
+
 def git_print_log(limit: int = 10, branch: str = "main"):
-    """
-    打印本地分支精简提交记录
-    :param limit: 最多展示多少条
-    :param branch: 分支名
-    """
+    """打印本地分支精简提交记录"""
     try:
         repo = Repo(project_path)
-        # 读取日志，按时间倒序
         commits = list(repo.iter_commits(branch, max_count=limit))
         print(f"\n===== 本地 {branch} 最近 {len(commits)} 条提交记录 =====")
         for c in commits:
@@ -149,9 +180,7 @@ def git_print_log(limit: int = 10, branch: str = "main"):
 
 
 def git_print_remote_log(limit: int = 10, branch: str = "main"):
-    """
-    打印远程 origin 分支精简提交记录
-    """
+    """打印远程 origin 分支精简提交记录"""
     try:
         repo = Repo(project_path)
         origin = repo.remote("origin")
@@ -171,10 +200,7 @@ def git_print_remote_log(limit: int = 10, branch: str = "main"):
 
 
 def git_show_commit(commit_hash: str):
-    """
-    查看单次提交：改动文件列表 + 信息
-    commit_hash 支持前7位短hash，例如 f672120
-    """
+    """查看单次提交：改动文件列表 + 信息"""
     try:
         repo = Repo(project_path)
         c = repo.commit(commit_hash)
@@ -193,14 +219,43 @@ def git_show_commit(commit_hash: str):
 
 
 if __name__ == '__main__':
-    git_push()  # 将本地文件上传到GIT仓库
-    # git_pull()  # 从GIT仓库拉取文件到本地项目文件夹
-    # 单独拉取文件
-    # git_pull_single_file("data/db_price.py", branch="main")
-    # 打印本地最近5条
-    # git_print_log(5)
-    # 打印远程最近5条
-    # git_print_remote_log(5)
-    # 查看指定提交改动文件
-    # git_show_commit("f672120")
-    pass
+    if __name__ == '__main__':
+        # ========== 示例 1：查看本地提交日志 ==========
+        # print("==== 示例 1：本地日志 ====")
+        # git_print_log(limit=5)
+
+        # ========== 示例 2：查看远程提交日志 ==========
+        # print("\n==== 示例 2：远程日志 ====")
+        # git_print_remote_log(limit=5)
+
+        # ========== 示例 3：单文件推送（只推送指定文件） ==========
+        # print("\n==== 示例 3：推送指定文件列表 ====")
+        # # 写相对仓库根目录路径
+        # files_to_push = [
+        #     "Git/push_pull.py",
+        #     "cfg_pool.yaml"
+        # ]
+        # git_push_files(
+        #     file_list=files_to_push,
+        #     branch="main",
+        #     commit_msg="更新：策略配置和git同步脚本"
+        # )
+        #
+        # # ========== 示例 4：单文件拉取覆盖 ==========
+        # print("\n==== 示例 4：单独拉取一个文件 ====")
+        # # 远程版本覆盖本地，前提：该文件本地没有未提交改动
+        # git_pull_single_file("cfg_pool.yaml", branch="main")
+        #
+        # # ========== 示例 5：查看某一条提交详情 ==========
+        # print("\n==== 示例 5：查看提交详情 ====")
+        # # 替换成你自己的短 hash，例如 "a2b3c4d"
+        # # git_show_commit("a2b3c4d")
+
+        # ========== 示例 6：全量推送（全部文件） ==========
+        # print("\n==== 示例 6：全量推送 ====")
+        git_push(branch="main", commit_msg="批量自动更新")
+        exit()
+        # ========== 示例 7：全量拉取覆盖（谨慎！破坏性） ==========
+        print("\n==== 示例 7：全量拉取覆盖 ====")
+        # git_pull(branch="main")
+
