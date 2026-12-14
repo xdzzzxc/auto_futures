@@ -5,7 +5,7 @@ common_conditions:
 - expr: "not is_cooling()"
 
 temp_params:
-  temp_profit: 60
+  temp_profit: 50
   temp_loss: 0
   temp_valid_trade_interval: 2
   temp_lots: 1

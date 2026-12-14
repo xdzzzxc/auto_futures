@@ -530,7 +530,10 @@ def init_shared_data(user_type, ts_code, target_days, trade_futures_list, get_pr
     fetch_future_data()
     check_ths_status()  # 检查同花顺期货通启动状态
     reset_temp_params_in_yaml(ts_code=shared_data.ts_code)  # 初始化程序时按程序预定值写入策略文件
-
+    open_price_info = get_open_price(ts_code=shared_data.ts_code)
+    if open_price_info is None:
+        print_context(f"获取期货品种[{shared_data.ts_code}]的开盘信息失败，程序已退出！")
+        exit()
 
 def main():
     # 【关键：开启全局异常捕获】

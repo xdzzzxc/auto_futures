@@ -1,27 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-开盘价获取模块（get_quote.py 整合版）
-
-整合说明（合并原 get_quote.py 与 reget_open_price.py）：
-1. 对外核心函数名保持不变：``get_open_price(ts_code=None)``，其他模块原有调用不受影响；
-2. 本模块不启动常驻线程，``get_open_price`` 为单次执行，由外部主循环 / 巡检周期调用；
-3. 取价优先级：当日本地缓存 → 历史最新缓存兜底 → 网络拉取 → 人工手动录入兜底；
-4. 冷启动兜底：进程内首次取某品种、本地又无任何缓存时，不受时段窗口限制必须拉一次网络，
-   保证开机后下游模块能拿到开盘价继续运行；网络失败再退历史缓存，仍无数据则转人工录入；
-5. 到点强制刷新：日盘 08:59、夜盘 20:59 进入对应窗口后，当日首次调用强制重取一次，
-   覆盖当日缓存；同一窗口当日只刷一次，标记按日期 + 会话记录，跨天自动失效；
-6. 网络拉取 / 手动录入成功后顺手清理过期缓存：每个合约只保留日期最新的一份，更早日期
-   （含周末 / 节假日休市遗留、两天前及以上）的文件自动删除。
-
-缓存目录：``get_data_cache_dir()/open_price/``
-缓存文件：``{合约小写}_{YYYYMMDD}_openprice.json``  例：``m2701_20261118_openprice.json``
+开盘价获取模块（get_quote.py 改版 GUI 弹窗录入版）
+变更：
+1. 独立 tkinter 窗口对话框，三个输入框：开盘价、昨结算价、昨收盘价
+2. 新增函数：保存成功后删除该品种全部其他旧 openprice json，只保留当前新文件
+3. 弹窗期间标记 shared_data.is_manual_inputing，供 main.py 屏蔽日志刷屏
+4. 移除控制台 input、控制台 5 分钟超时；保留最多重试 3 次录入机会
+5. 网络三次失败不再历史缓存兜底，只走 GUI 人工录入
+6. 20:59 之后缓存文件名日期 +1 天规则不变
 """
-
 import os
 import re
 import json
 import random
-from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, messagebox
+from datetime import datetime, timedelta
 from time import sleep
 
 import requests
@@ -34,7 +28,6 @@ from public.print_context import print_context
 from public.shared_data import get_data_cache_dir
 
 
-# 交易所 -> 东方财富 secids 市场代码
 EXCHANGE_CODE = {
     "上期所": 113,
     "大商所": 114,
@@ -45,36 +38,15 @@ EXCHANGE_CODE = {
 
 QUOTE_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 
-# 拉取窗口（一天内的秒数）
-DAY_WINDOW_START = 8 * 3600 + 59 * 60      # 08:59
-DAY_WINDOW_END = 15 * 3600                 # 15:00
-NIGHT_WINDOW_START = 20 * 3600 + 59 * 60   # 20:59
-NIGHT_WINDOW_END = 2 * 3600                # 02:00
+DAY_POLL_START = (8, 59, 0)
+DAY_POLL_END = (8, 59, 59)
+NIGHT_POLL_START = (20, 59, 0)
+NIGHT_POLL_END = (20, 59, 59)
 
-# 缓存文件名：{合约小写}_{YYYYMMDD}_openprice.json
 CACHE_FILE_RE = re.compile(r"^([a-z]+\d{3,4})_(\d{8})_openprice\.json$")
 
-# 本进程内已成功取过开盘价的品种集合（重启后自动清空，用于冷启动判断）
 _BOOTSTRAP_DONE = set()
-
-
-# ----------------------------------------------------------------------------
-# 时段 / 缓存工具
-# ----------------------------------------------------------------------------
-def _current_session(now: datetime = None) -> str:
-    """
-    返回当前会话标识：
-    - ``day``   日盘 08:59~15:00
-    - ``night`` 夜盘 20:59~次日02:00
-    - ``closed`` 其余时段
-    """
-    now = now or datetime.now()
-    total_sec = now.hour * 3600 + now.minute * 60 + now.second
-    if total_sec >= NIGHT_WINDOW_START or total_sec < NIGHT_WINDOW_END:
-        return "night"
-    if DAY_WINDOW_START <= total_sec < DAY_WINDOW_END:
-        return "day"
-    return "closed"
+_MAX_INPUT_RETRY = 3
 
 
 def _cache_folder() -> str:
@@ -87,70 +59,51 @@ def _cache_path(target_code: str, date_str: str) -> str:
     return os.path.join(_cache_folder(), f"{target_code}_{date_str}_openprice.json")
 
 
-def _find_latest_cache(target_code: str):
+def _target_cache_date_str(now: datetime) -> str:
+    if now.hour >= 20 and now.minute >= 59:
+        target_day = now + timedelta(days=1)
+    else:
+        target_day = now
+    return target_day.strftime("%Y%m%d")
+
+
+def _is_in_poll_window(now: datetime) -> bool:
+    h, m, s = now.hour, now.minute, now.second
+    if (h == DAY_POLL_START[0] and m == DAY_POLL_START[1]
+            and DAY_POLL_START[2] <= s <= DAY_POLL_END[2]):
+        return True
+    if (h == NIGHT_POLL_START[0] and m == NIGHT_POLL_START[1]
+            and NIGHT_POLL_START[2] <= s <= NIGHT_POLL_END[2]):
+        return True
+    return False
+
+
+def _delete_all_other_cache_for_code(target_code: str, keep_file: str):
     """
-    查找指定合约日期最新的一份缓存文件（兜底用）。
-    当日文件不存在时，凌晨夜盘 / 刚开机等场景可读上一交易日缓存容灾。
-    :return: 缓存文件绝对路径；未找到返回 None
-    """
-    folder = _cache_folder()
-    latest_name = None
-    latest_date = ""
-    try:
-        names = os.listdir(folder)
-    except Exception as e:
-        print_context(f"[WARN] 扫描缓存目录失败: {e}")
-        return None
-
-    for name in names:
-        m = CACHE_FILE_RE.match(name)
-        if not m:
-            continue
-        code, date_str = m.group(1), m.group(2)
-        if code != target_code:
-            continue
-        if date_str > latest_date:
-            latest_date, latest_name = date_str, name
-
-    return os.path.join(folder, latest_name) if latest_name else None
-
-
-def _cleanup_old_cache_files() -> None:
-    """
-    清理过期开盘价缓存：按合约分组，每组只保留日期最新的一份，
-    删除更早日期的残留文件（覆盖两天前、周末 / 节假日休市遗留）。
-    非本模块命名规则的文件不动。
+    删除同一个合约所有旧缓存文件，只保留 keep_file
     """
     folder = _cache_folder()
     try:
         names = os.listdir(folder)
     except Exception as e:
-        print_context(f"[WARN] 扫描缓存目录失败，跳过旧缓存清理: {e}")
+        print_context(f"[WARN] 扫描缓存目录失败，无法清理旧文件: {e}")
         return
 
-    groups = {}
     for name in names:
         m = CACHE_FILE_RE.match(name)
         if not m:
             continue
-        code, date_str = m.group(1), m.group(2)
-        groups.setdefault(code, []).append((date_str, name))
-
-    removed = 0
-    for code, items in groups.items():
-        if len(items) <= 1:
+        code = m.group(1)
+        if code != target_code:
             continue
-        # 日期降序，保留第 1 份（最新），其余删除
-        items.sort(key=lambda x: x[0], reverse=True)
-        for _, old_name in items[1:]:
-            try:
-                os.remove(os.path.join(folder, old_name))
-                removed += 1
-            except Exception as e:
-                print_context(f"[WARN] 删除旧缓存失败 {old_name}: {e}")
-
-    if removed:
-        print_context(f"[INFO] 已清理 {removed} 个过期开盘价缓存文件")
+        full_path = os.path.join(folder, name)
+        if full_path == keep_file:
+            continue
+        try:
+            os.remove(full_path)
+            print_context(f"[INFO] 删除旧缓存：{name}")
+        except Exception as e:
+            print_context(f"[WARN] 删除旧缓存失败 {name}: {e}")
 
 
 def _get_variables_lock():
@@ -158,7 +111,6 @@ def _get_variables_lock():
 
 
 def _update_shared_open_price(target_code: str, data_item: dict) -> None:
-    """加锁增量写入 shared_data.open_price，避免整体覆盖造成并发脏读。"""
     lock = _get_variables_lock()
     if lock is not None:
         with lock:
@@ -182,14 +134,12 @@ def _resolve_current_ts(ts_code=None) -> str:
 
 
 def _get_trigger_map() -> dict:
-    """当日到点刷新标记容器（key 带日期 + 会话，跨天自动失效）。"""
     if not hasattr(shared_data, "open_price_trigger_done") or shared_data.open_price_trigger_done is None:
         shared_data.open_price_trigger_done = {}
     return shared_data.open_price_trigger_done
 
 
 def _has_night_session(target_code: str) -> bool:
-    """查询品种是否有夜盘；查询失败按无夜盘处理。"""
     try:
         info = get_future_info(symbol=target_code) or {}
         return bool(info.get("night_trading", False))
@@ -198,18 +148,13 @@ def _has_night_session(target_code: str) -> bool:
         return False
 
 
-# ----------------------------------------------------------------------------
-# 网络拉取
-# ----------------------------------------------------------------------------
 def _fetch_remote_open_price(target_code: str) -> dict:
-    """请求东方财富行情接口，返回单品种开盘价数据；失败抛异常。"""
     prefix = target_code[:-4]
     try:
         exchange = futures_info[prefix]["exchange"]
     except Exception as e:
         raise Exception(f"品种 {target_code} 未配置交易所信息: {e}")
 
-    # 郑商所合约代码需转大写前缀 + 三位合约；其余交易所保持原代码
     if exchange == "郑商所":
         req_code = target_code[:-4].upper() + target_code[-3:]
     else:
@@ -262,12 +207,10 @@ def _fetch_remote_open_price(target_code: str) -> dict:
 
     if float(data_item["今日开盘价"]) <= 0:
         raise Exception("返回开盘价为 0，数据无效")
-
     return data_item
 
 
 def _load_cache_to_shared(cache_file: str, target_code: str, tag: str) -> bool:
-    """读取指定缓存文件并回填 shared_data；成功返回 True。"""
     try:
         with open(cache_file, "r", encoding="utf-8") as fp:
             data = json.load(fp)
@@ -283,41 +226,100 @@ def _load_cache_to_shared(cache_file: str, target_code: str, tag: str) -> bool:
         return False
 
 
-def _parse_price_text(text, field: str, required: bool) -> float:
+def show_price_input_dialog(target_code: str):
     """
-    解析价格输入文本。
-    - required=True：不能为空且必须 >0；
-    - required=False：留空返回 0.0；
-    解析失败抛 ValueError。
+    独立弹窗函数：三个输入框，开盘价 / 昨结算价 / 昨收盘价
+    返回字典 {open, settle, close} 或 None（取消/关闭/超时）
     """
-    if text is None:
-        return 0.0
-    t = str(text).strip().replace(",", "")
-    if t == "":
-        if required:
-            raise ValueError(f"{field}不能为空")
-        return 0.0
-    val = float(t)
-    if required and val <= 0:
-        raise ValueError(f"{field}必须大于0")
-    return val
+    result = None
+    timeout_task_id = None
+
+    def on_ok():
+        nonlocal result
+        if timeout_task_id is not None:
+            root.after_cancel(timeout_task_id)
+        try:
+            open_val = float(entry_open.get().strip())
+            settle_val = float(entry_settle.get().strip() or "0")
+            close_val = float(entry_close.get().strip() or "0")
+            if open_val <= 0:
+                messagebox.showerror("校验失败", "开盘价必须大于 0")
+                return
+            result = {
+                "open": open_val,
+                "settle": settle_val,
+                "close": close_val
+            }
+            root.destroy()
+        except ValueError:
+            messagebox.showerror("格式错误", "请输入合法数字")
+
+    def on_cancel():
+        nonlocal result
+        if timeout_task_id is not None:
+            root.after_cancel(timeout_task_id)
+        result = None
+        root.destroy()
+
+    def on_timeout():
+        nonlocal result
+        print_context(f"[手动录入] {target_code} 弹窗 1 分钟超时，自动取消")
+        result = None
+        root.destroy()
+
+    root = tk.Tk()
+    root.title(f"手动录入开盘信息 - {target_code}")
+    root.protocol("WM_DELETE_WINDOW", on_cancel)
+
+    base_w = 320
+    base_h = 180
+    root.geometry(f"{base_w}x{base_h}")
+
+    # 窗口在屏幕居中
+    root.update_idletasks()
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    x = (sw - base_w) // 2
+    y = (sh - base_h) // 2
+    root.geometry(f"{base_w}x{base_h}+{x}+{y}")
+
+    # 让 frame 本身在 root 里水平居中
+    frame = ttk.Frame(root, padding=12)
+    frame.place(relx=0.5, rely=0.5, anchor="center")
+
+    frame.grid_columnconfigure(0, weight=0)
+    frame.grid_columnconfigure(1, weight=0)
+
+    ttk.Label(frame, text="今日开盘价：").grid(row=0, column=0, sticky="w", pady=3)
+    entry_open = ttk.Entry(frame, width=14)
+    entry_open.grid(row=0, column=1, padx=8, pady=3)
+
+    ttk.Label(frame, text="昨日结算价：").grid(row=1, column=0, sticky="w", pady=3)
+    entry_settle = ttk.Entry(frame, width=14)
+    entry_settle.grid(row=1, column=1, padx=8, pady=3)
+
+    ttk.Label(frame, text="昨日收盘价：").grid(row=2, column=0, sticky="w", pady=3)
+    entry_close = ttk.Entry(frame, width=14)
+    entry_close.grid(row=2, column=1, padx=8, pady=3)
+
+    root.bind("<Return>", lambda e: on_ok())
+
+    btn_frame = ttk.Frame(frame)
+    btn_frame.grid(row=3, column=0, columnspan=2, pady=10)
+    ttk.Button(btn_frame, text="确定", command=on_ok).pack(side="left", padx=5)
+    ttk.Button(btn_frame, text="取消", command=on_cancel).pack(side="left", padx=5)
+
+    timeout_ms = 5 * 60 * 1000
+    timeout_task_id = root.after(timeout_ms, on_timeout)
+
+    root.grab_set()
+    root.mainloop()
+    return result
 
 
-# ----------------------------------------------------------------------------
-# 人工手动录入兜底（网络失败且无本地缓存时使用）
-# ----------------------------------------------------------------------------
-def manual_input_open_price(ts_code=None, open_price=None, pre_settle=None, pre_close=None):
+def manual_input_open_price(ts_code=None):
     """
-    网络拉取失败且无本地缓存时的人工兜底录入。
-
-    仅需录入：今日开盘价、昨日结算价、昨日收盘价；其余字段（交易所、会话、日期、
-    来源标记）自动补默认值。录入成功后写入当日缓存并回填 shared_data.open_price。
-
-    :param ts_code: 合约代码；为空取 shared_data 当前品种
-    :param open_price: 今日开盘价（外部预填，可跳过控制台交互）；必填且 >0
-    :param pre_settle: 昨日结算价；可留空 / 传 None，默认 0.0
-    :param pre_close: 昨日收盘价；可留空 / 传 None，默认 0.0
-    :return: 成功返回 data_item 字典；用户放弃 / 录入失败返回 None
+    调用独立 GUI 弹窗录入，最多重试 _MAX_INPUT_RETRY 次
     """
     target_code = _resolve_current_ts(ts_code)
     if not target_code:
@@ -325,221 +327,119 @@ def manual_input_open_price(ts_code=None, open_price=None, pre_settle=None, pre_
         return None
 
     now = datetime.now()
-    session = _current_session(now)
-
-    # 交易所自动取配置，取不到默认“未知”
+    target_date_str = _target_cache_date_str(now)
     prefix = target_code[:-4]
     try:
         exchange = futures_info[prefix]["exchange"]
     except Exception:
         exchange = "未知"
 
-    def _read_input(prompt: str):
-        """控制台读取一行；EOF / 中断视为放弃，返回 None。"""
+    for attempt in range(1, _MAX_INPUT_RETRY + 1):
+        print_context(f"[手动录入 {attempt}/{_MAX_INPUT_RETRY}] 网络拉取失败，弹出录入窗口")
+        vals = show_price_input_dialog(target_code)
+        if vals is None:
+            print_context("[手动录入] 用户取消录入")
+            return None
+
+        data_item = {
+            "ts_code": target_code,
+            "交易所": exchange,
+            "今日开盘价": vals["open"],
+            "昨日结算价": vals["settle"],
+            "昨日收盘价": vals["close"],
+            "日期": now.strftime("%Y%m%d %H:%M:%S"),
+            "来源": "手动录入",
+        }
+        cache_file = _cache_path(target_code, target_date_str)
         try:
-            return input(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            return None
+            with open(cache_file, "w", encoding="utf-8") as fp:
+                json.dump(data_item, fp, ensure_ascii=False, indent=4)
+        except Exception as e:
+            print_context(f"[ERROR] 手动录入缓存写入失败 {cache_file}: {e}")
+            continue
 
-    # 1. 开盘价（必填，>0）
-    if open_price is None:
-        print_context(
-            f"[手动录入] 网络与本地缓存均不可用，请手动录入品种 {target_code} 行情（输入 q 放弃）"
-        )
-        raw_open = _read_input(f"请输入 {target_code} 今日开盘价：")
-        if raw_open is None or raw_open.lower() in ("q", "quit", "exit"):
-            print_context("[手动录入] 用户放弃录入")
-            return None
-        open_price = raw_open
+        # 保存成功：删掉同合约其它旧文件，只保留这份
+        _delete_all_other_cache_for_code(target_code, cache_file)
 
-    try:
-        open_price_val = _parse_price_text(open_price, "今日开盘价", required=True)
-    except Exception as e:
-        print_context(f"[ERROR] 开盘价录入无效: {e}")
-        return None
+        _update_shared_open_price(target_code, data_item)
+        _BOOTSTRAP_DONE.add(target_code)
+        trigger_map = _get_trigger_map()
+        mark_key = f"{target_code}_{target_date_str}"
+        trigger_map[mark_key] = True
+        print_context(f"✅ 手动录入完成，已保存：{os.path.basename(cache_file)}")
+        return data_item
 
-    # 2. 昨结 / 昨收（可留空默认 0.0）
-    def _ask_optional(label: str, value):
-        if value is not None:
-            return _parse_price_text(value, label, required=False)
-        raw = _read_input(f"请输入 {target_code} {label}（可留空默认 0）：")
-        if raw is None or raw.lower() in ("q", "quit", "exit"):
-            return None
-        return _parse_price_text(raw, label, required=False)
-
-    try:
-        pre_settle_val = _ask_optional("昨日结算价", pre_settle)
-        if pre_settle_val is None:
-            print_context("[手动录入] 用户放弃录入")
-            return None
-        pre_close_val = _ask_optional("昨日收盘价", pre_close)
-        if pre_close_val is None:
-            print_context("[手动录入] 用户放弃录入")
-            return None
-    except Exception as e:
-        print_context(f"[ERROR] 昨结 / 昨收录入无效: {e}")
-        return None
-
-    data_item = {
-        "ts_code": target_code,
-        "交易所": exchange,
-        "今日开盘价": open_price_val,
-        "昨日结算价": pre_settle_val,
-        "昨日收盘价": pre_close_val,
-        "会话": session,
-        "日期": now.strftime("%Y%m%d %H:%M:%S"),
-        "来源": "手动录入",
-    }
-
-    today_str = now.strftime("%Y%m%d")
-    today_file = _cache_path(target_code, today_str)
-    try:
-        with open(today_file, "w", encoding="utf-8") as fp:
-            json.dump(data_item, fp, ensure_ascii=False, indent=4)
-    except Exception as e:
-        print_context(f"[ERROR] 手动录入缓存写入失败 {today_file}: {e}")
-        return None
-
-    _update_shared_open_price(target_code, data_item)
-    _BOOTSTRAP_DONE.add(target_code)
-    trigger_map = _get_trigger_map()
-    trigger_map[f"{target_code}_{today_str}_{session}"] = True
-    _cleanup_old_cache_files()
-    print_context(f"✅ 手动录入完成，已保存：{os.path.basename(today_file)}")
-    return data_item
+    print_context("[手动录入] 录入次数用尽，放弃")
+    return None
 
 
-# ----------------------------------------------------------------------------
-# 对外核心函数（函数名保持不变）
-# ----------------------------------------------------------------------------
 def get_open_price(ts_code=None, force_refresh: bool = False):
     """
-    获取当前品种开盘价（单次执行，不开线程）。
-
-    取价 / 刷新规则：
-    1. 读取当前品种（传入 ts_code 优先，否则取 shared_data.ts_code / default_tscode）；
-    2. 非强制刷新时，优先读当日缓存，当日缺失再兜底读该合约历史最新缓存；
-    3. 到点强制刷新：日盘 08:59 后、夜盘 20:59 后（仅夜盘品种）当日首次调用，
-       绕过缓存重取网络，覆盖当日文件；
-    4. 冷启动兜底：本进程首次取该品种、本地无任何缓存时，即便处于禁止拉取时段
-       也必须拉一次网络；网络失败退历史缓存，仍无数据则转人工手动录入兜底；
-    5. 其余窗口外场景且本地已有缓存：不请求网络，直接用缓存；
-    6. 拿到有效数据后顺手清理各合约更早日期的过期缓存。
-
-    :param ts_code: 指定合约代码；为空取 shared_data 当前品种
-    :param force_refresh: True 时绕过本地缓存直接拉网络（外部主动重取用）
-    :return: 成功返回 shared_data.open_price 字典；无任何可用数据返回 None
+    核心函数，签名不变，内置轮询等待窗口
     """
     target_code = _resolve_current_ts(ts_code)
     if not target_code:
         print_context("[WARN] shared_data 品种为空，跳过本轮开盘价获取")
         return None
 
-    now = datetime.now()
-    session = _current_session(now)
-    today_str = now.strftime("%Y%m%d")
-    today_file = _cache_path(target_code, today_str)
-    in_window = session in ("day", "night")
+    while True:
+        now = datetime.now()
+        target_date_str = _target_cache_date_str(now)
+        cache_file = _cache_path(target_code, target_date_str)
+        trigger_map = _get_trigger_map()
+        mark_key = f"{target_code}_{target_date_str}"
 
-    trigger_map = _get_trigger_map()
-    mark_key = f"{target_code}_{today_str}_{session}"
-    cold_start = target_code not in _BOOTSTRAP_DONE
-
-    # 判断到点强制刷新：窗口内、本会话当日首次触发；夜盘窗口仅对有夜盘品种强制刷新
-    need_force = False
-    if in_window and not trigger_map.get(mark_key):
-        if session == "night" and not _has_night_session(target_code):
-            need_force = False
-        else:
-            need_force = True
-
-    # 1. 非强制刷新：先读本地缓存（当日优先，历史兜底）
-    if not need_force and not force_refresh:
-        cache_file = today_file if os.path.exists(today_file) else _find_latest_cache(target_code)
-        if cache_file:
-            tag = "本地缓存获取开盘信息"
-            if os.path.basename(cache_file) != os.path.basename(today_file):
-                tag = "历史缓存兜底获取开盘信息"
-            if _load_cache_to_shared(cache_file, target_code, tag):
-                _cleanup_old_cache_files()
+        if os.path.exists(cache_file) and not force_refresh:
+            if _load_cache_to_shared(cache_file, target_code, "本地缓存文件加载开盘信息"):
                 return shared_data.open_price
 
-    # 2. 判断是否允许网络拉取：
-    #    - 外部 force_refresh；
-    #    - 窗口内到点强制刷新；
-    #    - 冷启动（本进程首次取该品种）：不受窗口限制先拉一次当日价，拉失败再退历史缓存；
-    #    - 其余窗口外场景不拉网络。
-    allow_network = force_refresh or need_force or cold_start
+        in_poll_window = _is_in_poll_window(now)
+        allow_network = force_refresh or in_poll_window or (target_code not in _BOOTSTRAP_DONE)
 
-    if not allow_network:
-        if session == "closed":
-            print_context("[INFO] 非拉取时段且本地已有缓存，跳过网络请求")
-        return None
+        if not allow_network:
+            sleep(0.2)
+            continue
 
-    # 3. 网络拉取
-    try:
-        data_item = _fetch_remote_open_price(target_code)
-    except Exception as err:
-        print_context(f"[ERROR] 开盘价网络拉取失败，尝试历史缓存兜底: {err}")
-        fallback = _find_latest_cache(target_code)
-        if fallback and _load_cache_to_shared(fallback, target_code, "网络失败，历史缓存兜底"):
-            _cleanup_old_cache_files()
-            return shared_data.open_price
-        # 历史缓存也没有：转人工手动录入兜底，保证下游有开盘价可继续运行
-        manual = manual_input_open_price(ts_code=target_code)
-        if manual:
-            return shared_data.open_price
-        return None
+        try:
+            data_item = _fetch_remote_open_price(target_code)
+        except Exception as err:
+            print_context(f"[ERROR] 开盘价网络拉取失败: {err}，进入人工录入流程")
+            manual_data = manual_input_open_price(ts_code=target_code)
+            if manual_data:
+                return shared_data.open_price
+            return None
 
-    data_item["会话"] = session
-    data_item["日期"] = now.strftime("%Y%m%d %H:%M:%S")
+        data_item["日期"] = now.strftime("%Y%m%d %H:%M:%S")
+        with open(cache_file, "w", encoding="utf-8") as fp:
+            json.dump(data_item, fp, ensure_ascii=False, indent=4)
 
-    with open(today_file, "w", encoding="utf-8") as fp:
-        json.dump(data_item, fp, ensure_ascii=False, indent=4)
+        # 网络拉取成功：删除同合约其它旧缓存，只保留新文件
+        _delete_all_other_cache_for_code(target_code, cache_file)
 
-    _update_shared_open_price(target_code, data_item)
-    _BOOTSTRAP_DONE.add(target_code)
-    trigger_map[mark_key] = True
-    print_context(f"✅ 开盘价拉取成功，已保存：{os.path.basename(today_file)}")
-
-    # 拉取成功后清理过期缓存（同一合约仅保留最新日期一份）
-    _cleanup_old_cache_files()
-    return shared_data.open_price
+        _update_shared_open_price(target_code, data_item)
+        _BOOTSTRAP_DONE.add(target_code)
+        trigger_map[mark_key] = True
+        print_context(f"✅ 开盘价拉取成功，已保存：{os.path.basename(cache_file)}")
+        return shared_data.open_price
 
 
-# ----------------------------------------------------------------------------
-# 夜盘重取入口（非阻塞，兼容旧调用；内部走 get_open_price 统一逻辑）
-# ----------------------------------------------------------------------------
 def refresh_night_open_price(ts_code=None):
-    """
-    夜盘开盘价重取入口（不开线程、内部不 sleep 轮询）。
-
-    保留该函数仅为兼容外部旧调用；到点强制刷新逻辑已并入 ``get_open_price``，
-    外部主循环周期调用 ``get_open_price()`` 即可自动完成 20:59 夜盘重取。
-
-    :param ts_code: 指定合约代码；为空取 shared_data 当前品种
-    :return: True=本轮已就绪 / 已重取；False=未触发
-    """
     if getattr(shared_data, "stop_flag", False):
         return False
-
     target_code = _resolve_current_ts(ts_code)
     if not target_code:
         return False
-
     now = datetime.now()
-    if _current_session(now) != "night":
+    if not _is_in_poll_window(now):
         return False
-
     if not _has_night_session(target_code):
         return False
-
     data = get_open_price(ts_code=target_code, force_refresh=True)
     return data is not None
 
 
 if __name__ == "__main__":
-    # 独立调试入口：直接拉当前品种开盘价
     shared_data.open_price_trigger_done = {}
     shared_data.stop_flag = False
+    shared_data.is_manual_input = False
     print(get_open_price(ts_code="jd2701"))

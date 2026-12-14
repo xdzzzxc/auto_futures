@@ -60,7 +60,7 @@ login_control = {}  # 登录期货通交易软件
 ths_common_control = {}  # 交易平台常用控件字典,此处为多进程管理模式，以便进程数据共享
 condition_control = {}  # 条件单窗口控件映射字典
 logger: logging.Logger | None = None  # 根据用户选择的日志器
-quote_list = ["m2701", "c2701", "ma2701", "dj2701", "au2701", "ag2701", "cu2701"]  # 默认要从东方财富网获取开盘价等信息的期货品种
+quote_list = ["m2701", "c2701", "ma2701"]  # 默认要从东方财富网获取开盘价等信息的期货品种
 ts_code = "m2701"  # 期货商品代码（如au2601)通过人工手动选择后作为本次交易主体品种
 default_tscode = "m2701"  # 当在无人进入期货交易时，自动选择该期货品种作为当日的交易品种
 # search_future_list = []  # 待搜索的期货商品代码列表
@@ -316,7 +316,7 @@ def click_position_ctrl(rect_tuple, settle_wait: float = 0.2, post_click_wait: f
     while True:
         if time.time() - total_start > max_wait_timeout:
             raise TimeoutError(
-                f"click_position:等待鼠标稳定超时{max_wait_timeout}s，检测到人为持续操作鼠标，放弃点击。目标坐标({target_x},{target_y})"
+                f"等待鼠标稳定超时{max_wait_timeout}s，检测到人为持续操作鼠标，放弃点击。目标坐标({target_x},{target_y})"
             )
 
         curr_x, curr_y = get_cursor_pos()

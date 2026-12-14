@@ -397,7 +397,7 @@ def wait_position_filled(target_ts_code: str, max_wait_sec=60, poll_interval=1.0
     print_context(f"开始等待[{target_ts_code}]成交，最大等待{max_wait_sec}秒……")
     while time.time() - start < max_wait_sec:
         try:
-            pos_list = click_position()
+            pos_list = click_position_ctrl()
             pos_codes = [item.get("ts_code", "").upper() for item in pos_list]
             if target_ts_code.upper() in pos_codes:
                 print_context(f"✅检测到持仓[{target_ts_code}]，报单已经成交，继续设置云止损止盈")
