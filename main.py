@@ -21,7 +21,7 @@ from audio.play_alert import *
 from tools.fetch_future_trend import trend_poll_loop
 from core.monitor_multi_position import is_lock_position, monitor_multi_position_profit_loss
 from tools.read_write_yaml import write_yaml, open_yaml_file
-
+import threading
 TIMEOUT_SEC = 30
 
 def global_exception_handler(exc_type, exc_value, exc_traceback):

@@ -82,17 +82,18 @@ def write_yaml(fut_code: str = None, node: str = "temp_params") -> bool:
 
         sub_node["temp_profit"] = pre_profit
         sub_node["temp_loss"] = pre_loss
-        sub_node["valid_trade_interval"] = valid_trade_interval
+        sub_node["temp_valid_trade_interval"] = valid_trade_interval
         sub_node["trading_future_code"] = fut_code
         sub_node["temp_lots"] = tscode_lots_dict.get(fut_code, default_lots_dict.get(fut_code[:-4], 1))
         sub_node["temp_direction"] = direction
         sub_node["temp_get_price_interval"] = get_price_interval
+        sub_node["temp_hold_value"] = hold_value
 
         from ruamel.yaml.comments import CommentedMap
         new_sub = CommentedMap(sub_node)
         root_data[node] = new_sub
 
-        print(f"[write_yaml] 准备写入：{new_sub}")
+        # print(f"[write_yaml] 准备写入：{new_sub}")
 
         with open(yaml_file_path, "w", encoding="utf-8") as f:
             yaml.dump(root_data, f)

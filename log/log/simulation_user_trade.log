@@ -51399,3 +51399,15 @@ NameError: name 'dict_rlock' is not defined
 2026-12-13 11:15:00 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序
 2026-12-14 08:49:01 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序
 2026-12-14 08:50:51 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-12-14 12:17:53 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-12-14 13:17:58 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-12-14 13:18:20 - simulation_user - CRITICAL - main.py[36] global_exception_handler - trace_id=- - 【全局未捕获异常】程序崩溃
+Traceback (most recent call last):
+  File "E:\auto_futures\main.py", line 663, in <module>
+    main()
+  File "E:\auto_futures\main.py", line 575, in main
+    price_thread = threading.Thread(target=get_current_price, name="PriceThread", daemon=True)
+NameError: name 'threading' is not defined
+2026-12-14 13:20:26 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-12-14 13:25:34 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序
+2026-12-14 14:42:00 - simulation_user - INFO - main.py[517] init_shared_data - trace_id=INT - 开始初始化交易程序

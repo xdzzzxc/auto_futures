@@ -640,7 +640,7 @@ def monitor_multi_position_profit_loss():
             print_flag = True
             if not shared_data.is_trade_period():
                 print(f"\r【多仓监控】：未开市，等待开市 >>> "
-                      f"拟交易品种：{shared_data.ts_code} 今日走势：{shared_data.direction} 止盈：{shared_data.pre_profit}"
+                      f"拟交易品种：{shared_data.ts_code} 今日走势：{shared_data.direction} 止盈：{shared_data.pre_profit}  "
                       f"止损：{shared_data.pre_loss}    [{datetime.now().strftime('%H:%M:%S')}]", flush=True, end="")
                 sleep(1)
                 continue
@@ -666,8 +666,8 @@ def monitor_multi_position_profit_loss():
                 pnl_txt = f"{pnl:.2f}" if pnl is not None else "--"
                 status_parts.append(f"{variety}-{dir_txt} [{pnl_txt}]")
             status_str = " | ".join(status_parts)
-            print(f"\r[{datetime.now().strftime('%H:%M:%S')}] 今日主货：{shared_data.ts_code} 走势：{shared_data.direction} "
-                  f"【目前多仓监控信息】 | {status_str} | 止盈={shared_data.pre_profit} 止损={shared_data.pre_loss}", flush=True, end="")
+            print(f"\r[{datetime.now().strftime('%H:%M:%S')}] 今日主交易品种：{shared_data.ts_code}({shared_data.direction}) "
+                  f" 止盈={shared_data.pre_profit} 止损={shared_data.pre_loss}  多仓监控程序 >>> {status_str}", flush=True, end="")
 
             # 逐行判断：命中即平，平完一行直接结束本轮；下一轮重新扫描最新持仓，不攒候选列表、不批量平仓
             for idx, row in ths_win_data.items():

@@ -52,23 +52,22 @@ MAX_BUFFER_COUNT = FLUSH_INTERVAL // get_price_interval  # 缓冲区最多存200
 read_mode = True  # 读取期货品种的当日价格模式：默认是deque数据-True;db数据库数据-False;
 
 ui_busy: bool = False
-# sideways_product_list = {"m", "c", "jd"}
-
 # __________________________________________________
 check_ths_status_flag: bool = True  # 表示正常状态，False表示断线状态
 login_control = {}  # 登录期货通交易软件
 ths_common_control = {}  # 交易平台常用控件字典,此处为多进程管理模式，以便进程数据共享
 condition_control = {}  # 条件单窗口控件映射字典
 logger: logging.Logger | None = None  # 根据用户选择的日志器
-quote_list = ["m2701", "c2701", "ma2701"]  # 默认要从东方财富网获取开盘价等信息的期货品种
+
 ts_code = "m2701"  # 期货商品代码（如au2601)通过人工手动选择后作为本次交易主体品种
+quote_list = [ts_code]  # 默认要从东方财富网获取开盘价等信息的期货品种
 default_tscode = "m2701"  # 当在无人进入期货交易时，自动选择该期货品种作为当日的交易品种
 # search_future_list = []  # 待搜索的期货商品代码列表
 open_price = {}  # 交易品种开盘价信息：trade.order()
 pre_profit = 60  # 手动设置固定止盈值
 pre_loss = 0  # 手动设置固定止损值
 hold_value = 0  # 手动设置云保本值（取价差值）
-target_days = 15  # 从tu_share获取ts_code历史行情数据（天数）
+target_days = 10  # 从tu_share获取ts_code历史行情数据（天数）
 lot_size = 8  # 期货买卖手数，默认值1，不同商品规定必须最少多少手
 tscode_lots_dict = {}  # 当日交易期货品种的手数设置
 default_lots_dict = {"m": 1, "c": 2, "ma": 3, "jd": 2}  # 这里是券商规定的最少手数，当修改策略文件时也可自定义当日品种的交易手数，但必须是大于等默认手数值。
@@ -479,12 +478,6 @@ def simulate_input(window, ctrl, value):
 
 def set_lots(fut_code: str = None, lots: int = None) -> bool:
     global lot_size, ts_code
-    # use_code = fut_code or ts_code
-    # # use_lots = lots if lots is not None else lot_size
-    # use_lots = tscode_lots_dict.get(use_code)
-    # if not use_code or use_lots <= 0:
-    #     return False
-
     try:
         with ctrl_rlock:
             lot_ctrl = ths_common_control.get("手数")
@@ -501,59 +494,6 @@ def set_lots(fut_code: str = None, lots: int = None) -> bool:
     except Exception as e:
         print(f"\r设置手数失败：{e}", flush=True, end='')
         return False
-    # global ts_code
-    # window = trade_window
-    # # 安全取控件，不存在直接返回None
-    # with ctrl_rlock:
-    #     lot_ctrl = ths_common_control.get("手数")
-    # if not lot_ctrl:
-    #     print_context(f"⚠️[set_lots] ths_common_control 找不到【手数】控件，跳过UI填充，仅内存生效")
-    #     return
-    #
-    #
-    # # 读取界面当前合约（控件缺失/读取异常时回退到全局 ts_code，避免 KeyError 中断）
-    # with ctrl_rlock:
-    #     code_ctrl = ths_common_control.get("期货代码")
-    # ui_code = ""
-    # if code_ctrl:
-    #     try:
-    #         ui_code = code_ctrl.window_text().strip()
-    #     except Exception:
-    #         ui_code = ""
-    # with variables_rlock:
-    #     if ui_code:
-    #         ts_code = ui_code
-    # print_context(f"[set_lots DEBUG] 界面读到合约：{ts_code}")
-    #
-    # with dict_rlock:
-    #     old_cache_val = tscode_lots_dict.get(ts_code, "不存在")
-    #     prefix = ts_code[:-4] if len(ts_code) >= 4 else ""
-    #     default_val = default_lots_dict.get(prefix, 1)
-    #     fut_lots = tscode_lots_dict.get(ts_code, lot_size)
-    #     lots = max(fut_lots, default_val)
-    # print_context(f"[set_lots DEBUG] 前缀:{prefix} 缓存原值:{old_cache_val} 目标手数:{fut_lots}")
-    #
-    # if fut_lots < 1 or fut_lots > 10:
-    #     print_context(f"[set_lots DEBUG] 手数 {fut_lots} 超出范围，跳过设置")
-    #     return
-    #
-    # print_context(f"[set_lots DEBUG] 合约[{ts_code}]交易手数： {lots} 手")
-    # with variables_rlock:
-    #     trade_window.set_focus()
-    #     trade_window.maximize()
-    #     lot_ctrl.set_text(lot_size)
-    # # print_context(f"lot_ctrl-type:({lot_ctrl._control_types})")
-    # # print_context(f'手数控件类型：{lot_ctrl.window_text()}')
-    # # simulate_input(ctrl=lot_ctrl, window=window, value=str(fut_lots))
-    # # lot_ctrl.type_keys("{ENTER}")
-    # sleep(0.2)
-    #
-    # with dict_rlock:
-    #     tscode_lots_dict[ts_code] = fut_lots
-    # print_context(f"[set_lots DEBUG] 今日期货交易目标：{ts_code} -> {fut_lots}手！")
-
-
-
 
 
 def get_data_cache_dir(marker=None, folder: int=0):
@@ -572,24 +512,6 @@ def get_data_cache_dir(marker=None, folder: int=0):
     cache_folder.mkdir(parents=True, exist_ok=True)
     return str(cache_folder) if folder == 0 else str(root_dir)
 
-# 统一弹窗的写法,目前暂未复用,如有必要请在main.py模块中参照修改
-# def get_direction(title="交易方向", msg=None) -> str | None:
-#     import tkinter as tk
-#     default_dir = direction
-#     if msg is None:
-#         msg = (f"金投网推荐[{ts_code}]: {'暂无推荐' if not direction else direction}"
-#                f"\n要变更交易方向，请手动选择！")
-#     options = ["Rise", "Fall", "Sideways", "Cautious", "Ease"]
-#
-#     # 不新建Tk，创建弹窗依附主窗口
-#     root = tk.Toplevel()
-#     root.title(title)
-#     root.attributes('-topmost', True)
-#     root.lift()
-#     root.resizable(False, False)
-#     root.attributes('-toolwindow', True)
-#     # 其余逻辑不变...
-#     root.wait_window() # 替换mainloop，阻塞等待弹窗关闭
 
 def clean_old_trade_db(db_folder_path: str = None, dry_run: bool = True):
     """
@@ -661,12 +583,5 @@ def clean_old_trade_db(db_folder_path: str = None, dry_run: bool = True):
 
 if __name__ == "__main__":
 
-    # print_context(f"今天是：{datetime.now().strftime('%Y/%m/%d %H:%M:%S')},期货交易：{is_trade_period}")
-    # print(default_futures)
-    # get_direction()
-    # click_position(rect_tuple=(100,100,200,200))
-    # print(is_trade_status())
-    # click_control(text="锁仓", control_type="Text", click_btn=0)
-    # connect_ths()
     print(get_data_cache_dir( folder=1))
     pass

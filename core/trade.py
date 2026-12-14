@@ -261,24 +261,27 @@ def sync_temp_params(new_pool: dict):
     # 2. 临时手数 temp_lots（核心：只更新tscode_lots_dict，不碰default_lots_dict）
     lot_val = None
     if temp_lots_raw is not None:
-        try:
-            lot_val = int(temp_lots_raw)
-            if 1 <= lot_val <= 10:
-                with dict_rlock:
-                    shared_data.tscode_lots_dict[shared_data.ts_code] = lot_val
+        if not is_trade_status() and is_cooling():
+            try:
+                lot_val = int(temp_lots_raw)
+                if 1 <= lot_val <= 10:
+                    with dict_rlock:
+                        shared_data.tscode_lots_dict[shared_data.ts_code] = lot_val
 
-                with variables_rlock:
-                    shared_data.lot_size = lot_val
-                print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易手数变更为：{lot_val}手")
-                # 新增：自动刷新UI手数框（控件未定位/异常时仅告警，不中断后续临时参数同步）
-                try:
-                    set_lots()
-                except Exception as ui_err:
-                    print_context(f"⚠️[临时参数] UI手数框刷新失败：{ui_err}，仅内存生效")
-            else:
-                print_context(f"❌[临时参数] temp_lots={lot_val} 超出范围(1~10)，跳过")
-        except (ValueError, TypeError):
-            print_context(f"❌[临时参数] temp_lots 数值解析失败: {temp_lots_raw}")
+                    with variables_rlock:
+                        shared_data.lot_size = lot_val
+                    print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易手数变更为：{lot_val}手")
+                    # 新增：自动刷新UI手数框（控件未定位/异常时仅告警，不中断后续临时参数同步）
+                    try:
+                        set_lots()
+                    except Exception as ui_err:
+                        print_context(f"⚠️[临时参数] UI手数框刷新失败：{ui_err}，仅内存生效")
+                else:
+                    print_context(f"❌[临时参数] temp_lots={lot_val} 超出范围(1~10)，跳过")
+            except (ValueError, TypeError):
+                print_context(f"❌[临时参数] temp_lots 数值解析失败: {temp_lots_raw}")
+        else:
+            print_context(f"目前不能更新手数>>> 交易状态：{is_trade_status()} | 冷却期：{not is_cooling()}")
 
     # 3. 价格拉取频率
     if temp_get_price_interval is not None:
@@ -300,12 +303,12 @@ def sync_temp_params(new_pool: dict):
         print_context(f"[{shared_data.ts_code}]今日交易大盘方向（已选，未变更）：{shared_data.direction}")
 
     # 5. 保本差值 temp_hold_value
-    if temp_hold_value is not None and float(temp_hold_value) > 1:
+    if temp_hold_value is not None and float(temp_hold_value) > 4:
         try:
             hv = int(temp_hold_value)
             with variables_rlock:
                 shared_data.hold_value = hv
-            print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易保本差值临时修改为：{hv},只能在下次交易时生效！")
+            print_context(f"✅[临时参数热更新] [{shared_data.ts_code}]交易保本差值临时修改为：{hv},!*下次交易时生效*!")
         except (ValueError, TypeError):
             print_context(f"❌[临时参数] temp_hold_value 解析失败: {temp_hold_value}")
 
@@ -330,11 +333,6 @@ def sync_temp_params(new_pool: dict):
             print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_profit 更新为 {tp_val:.2f}")
         except (ValueError, TypeError):
             print_context(f"❌[临时参数] temp_profit 数值解析失败: {temp_profit}")
-    # else:
-    #
-    #     with variables_rlock:
-    #         shared_data.pre_profit = 0
-    #     print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_profit 更新为 {0:.2f}")
 
     if temp_loss is not None:
         try:
@@ -345,10 +343,6 @@ def sync_temp_params(new_pool: dict):
             print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_loss 更新为 {tl_val:.2f}")
         except (ValueError, TypeError):
             print_context(f"❌[临时参数] temp_loss 数值解析失败: {temp_loss}")
-    # else:
-    #     with variables_rlock:
-    #         shared_data.pre_loss = 0
-    #     print_context(f"✅[临时参数热更新] [{use_lots}手{shared_data.ts_code}] pre_loss 更新为 {0:.2f}")
 
 
 def load_config_pool(yaml_path: str):

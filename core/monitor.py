@@ -128,10 +128,7 @@ def auto_trade(trade_dir=None):
         print_context(f"今日交易明细 - {get_today_trade_stat()}")
         with shared_data.variables_rlock:
             shared_data.valid_time = None
-        # ===== 关键：注释掉这里提前调用set_loss_profit() =====
-        # 原因：此时order线程还在auto_trade内部，loss_profit_param还没写入有效值，
-        # 提前调用会导致todo_list为空，白跑一趟。云单设置统一交给order线程末尾执行。
-        # set_loss_profit()
+
     else:
         print_context(f"❌[{datetime.now().strftime('%H:%M:%S')}]开仓等待{max_wait_sec}秒未检测到持仓，请检查委托是否成交")
     return cur_price
@@ -274,7 +271,7 @@ def monitor_profit_loss():
                     f"交易手数：{shared_data.tscode_lots_dict.get(ts_code)}手 策略编号："
                     f"{shared_data.trade_menu_dict.get('rule_id', 'unknow')} "
                     f"大盘走势：{shared_data.direction} 交易方向：{trade_direction} 止盈阈值={pre_profit} 止损阈值={pre_loss} "
-                    f"云保本单（差值）={_hold_v} 止盈价：{shared_data.trade_menu_dict.get('profit_price','--')} 止损价：{shared_data.trade_menu_dict.get('loss_price','--')} "
+                    f"交易价：{shared_data.trade_price or '-lost-'} 云保本单（差值）={_hold_v} 止盈价：{shared_data.trade_menu_dict.get('profit_price','--')} 止损价：{shared_data.trade_menu_dict.get('loss_price','--')} "
                     f"浮动盈亏={profit:.2f}\033[K", flush=True, end="")
 
             except Exception as e:
